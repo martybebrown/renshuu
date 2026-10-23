@@ -7103,480 +7103,1449 @@ function formatEngBreakdown(text) {
     's': '#1A1A1A',   // black shoes
   };
 
-  // ── Town map (rendered as colored rectangles on canvas) ──
-  // Ground layer + buildings + decorations
-  // Map is 320×200 virtual pixels
-  // ── Zone-based world: each zone is one 320×200 screen ──
-  // Zone 0 = favorites, zone -1 = can't go further left
-  // Walking right generates new zones from scenario pool.
+  // ── World layout (320×200 virtual) ──
+  // Each zone is one screen: a row of storefronts on the far side of a pedestrian
+  // shotengai, viewed head-on. Actors scale with Y to fake depth (Sierra SCI style).
+  // Walking off the right edge generates the next street from the scenario pool.
+  const FACADE_BASE = 112;
+  const WALK_TOP = 117;
+  const NPC_Y = 125;
+  const SHOPS_PER_ZONE = 4;
+  const SHOP_SLOTS = [{ x: 6, w: 70 }, { x: 85, w: 70 }, { x: 165, w: 70 }, { x: 244, w: 70 }];
+  const GAP_XS = [80, 160, 240];
+  const VP = { x: 160, y: 40 };
+  const SHELF = ['#D84040', '#F0C030', '#3A8AD8', '#48A848', '#E8E8E8', '#E07830'];
 
-  // Building slot templates — 4 top slots, 4 bottom slots per zone
-  // Each slot: { x, y, w, h } for the building footprint
-  const BSLOTS_TOP = [
-    { x: 8,   y: 72, w: 50, h: 38 },
-    { x: 68,  y: 74, w: 56, h: 36 },
-    { x: 182, y: 74, w: 52, h: 36 },
-    { x: 248, y: 70, w: 60, h: 40 },
+  function depthScale(y) {
+    const t = (Math.max(WALK_TOP, Math.min(198, y)) - WALK_TOP) / (198 - WALK_TOP);
+    return 0.8 + t * 0.5;
+  }
+
+  function mulberry32(a) {
+    return function() {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function shade(hex, amt) {
+    const n = parseInt(hex.slice(1), 16);
+    const c = v => Math.max(0, Math.min(255, v + amt));
+    return '#' + [c(n >> 16), c((n >> 8) & 255), c(n & 255)].map(v => v.toString(16).padStart(2, '0')).join('');
+  }
+
+  function px(g, x, y, w, h, c) { g.fillStyle = c; g.fillRect(x, y, w, h); }
+  function dither(g, x, y, w, h, c) {
+    g.fillStyle = c;
+    for (let yy = y; yy < y + h; yy++)
+      for (let xx = x + ((x + yy) & 1); xx < x + w; xx += 2) g.fillRect(xx, yy, 1, 1);
+  }
+  function speckle(g, x, y, w, h, c, rand, density) {
+    g.fillStyle = c;
+    const n = Math.round(w * h * density);
+    for (let i = 0; i < n; i++) g.fillRect(x + Math.floor(rand() * w), y + Math.floor(rand() * h), 1, 1);
+  }
+
+  // ── Street themes ──
+  const THEMES = {
+    shotengai:  { backdrop: 'city',      pave: ['#A89A84', '#988A74'], front: 'rail', lanterns: true },
+    sakura:     { backdrop: 'mountains', pave: ['#AE9E8A', '#9E8E7A'], front: 'sakura', petals: true },
+    shrine:     { backdrop: 'pagoda',    pave: ['#A8A294', '#989284'], front: 'stone' },
+    market:     { backdrop: 'city',      pave: ['#9A8C7A', '#8A7C6A'], front: 'bikes', lanterns: true },
+    harbor:     { backdrop: 'sea',       pave: ['#9A9890', '#8A8880'], front: 'water' },
+    shitamachi: { backdrop: 'city',      pave: ['#A49480', '#948470'], front: 'plants' },
+    student:    { backdrop: 'city',      pave: ['#A4A29A', '#94928A'], front: 'bikes' },
+    onsen:      { backdrop: 'mountains', pave: ['#A89888', '#988878'], front: 'stone', lanterns: true, vents: true },
+    alley:      { backdrop: 'city',      pave: ['#8A8074', '#7A7064'], front: 'plants' },
+  };
+  const STREETS = [
+    { name: '桜通り — Sakura Street', theme: 'sakura' },
+    { name: '神社通り — Shrine Avenue', theme: 'shrine' },
+    { name: '夜市 — Night Market', theme: 'market' },
+    { name: '港町 — Harbor District', theme: 'harbor' },
+    { name: '下町 — Shitamachi', theme: 'shitamachi' },
+    { name: '学生街 — Student Quarter', theme: 'student' },
+    { name: '温泉通り — Onsen Road', theme: 'onsen' },
+    { name: '商店街 — Shopping Arcade', theme: 'market' },
+    { name: '裏路地 — Back Alley', theme: 'alley' },
+    { name: '祭り通り — Festival Lane', theme: 'market' },
   ];
-  const BSLOTS_BOT = [
-    { x: 10,  y: 142, w: 48, h: 36 },
-    { x: 68,  y: 142, w: 48, h: 36 },
-    { x: 182, y: 142, w: 52, h: 36 },
-    { x: 248, y: 142, w: 64, h: 40 },
-  ];
-  const NPC_TOP_Y = 108, NPC_BOT_Y = 135;
 
-  // Building color palettes (randomized per building)
-  const BLDG_PALETTES = [
-    { fill: '#3A2A1A', roof: '#8A2020' },  // dark wood / red roof
-    { fill: '#C8B898', roof: '#5A4830' },  // beige / brown roof
-    { fill: '#E8E8DD', roof: '#228844' },  // white / green roof
-    { fill: '#D8C8A0', roof: '#4A3A2A' },  // cream / dark roof
-    { fill: '#5A4038', roof: '#3A2A1A' },  // dark brown
-    { fill: '#C8B080', roof: '#6A5030' },  // tan / brown
-    { fill: '#2A1A0A', roof: '#1A1008' },  // very dark (izakaya)
-    { fill: '#D0C0A0', roof: '#6A4A30' },  // light wood
-    { fill: '#B8A888', roof: '#4A3A28' },  // stone
-    { fill: '#E0D0B0', roof: '#3A6828' },  // pale / green roof
-  ];
+  // ── Storefront styles (keyed by inferBackground() + a few specials) ──
+  const SHOP_STYLES = {
+    restaurant: { wall: '#6A4428', wall2: '#5A3820', roof: 'kawara', front: 'noren', noren: '#2A3A6A', lanterns: '#C83020', sign: '#2A1A10', signText: '#F0E0C0', steam: true },
+    bathhouse:  { wall: '#E8E0D0', wall2: '#5A4030', roof: 'kawara', front: 'noren', noren: '#2A4A8A', noren2: '#B83040', chimney: true, sign: '#3A2A1A', signText: '#F0E0C0' },
+    cafe:       { wall: '#E8D8B8', roof: 'flat', front: 'window', awning: ['#2E6A4A', '#E8E0D0'], sign: '#2E4A3A', signText: '#F0E8D0' },
+    shop:       { wall: '#D8C8A0', roof: 'flat', front: 'window', awning: ['#B83030', '#F0E8E0'], sign: '#F0E8D8', signText: '#2A2018' },
+    night:      { wall: '#3A3448', roof: 'flat', front: 'glass', glass: '#5A4A6A', neon: ['#FF4AA0', '#4AE0FF', '#FFE04A'], sign: '#1A1420', signText: '#FF9AD0' },
+    konbini:    { wall: '#F0F0EC', roof: 'flat', front: 'glass', glass: '#E8F2F0', bright: true, stripes: ['#2A6AC8', '#3AA858', '#F08A2A'], sign: '#FFFFFF', signText: '#2A4A8A' },
+    temple:     { wall: '#ECE6D4', wall2: '#5A3A22', roof: 'temple', front: 'gate', lanterns: '#E8D8B0', sign: '#2A1A10', signText: '#F0D890' },
+    office:     { wall: '#9AA0A8', roof: 'flat', front: 'glass', grid: true, sign: '#2A3040', signText: '#E0E8F0' },
+    park:       { park: true, sign: '#5A3A22', signText: '#F0E0C0' },
+    festival:   { roof: 'stall', awning: ['#C82828', '#F0F0F0'], lanterns: '#E84020', sign: '#2A1A10', signText: '#FFE080' },
+    waterfront: { wall: '#7A8A90', wall2: '#5A4A3A', roof: 'kawara', front: 'noren', noren: '#2A5A8A', crates: true, sign: '#2A3A4A', signText: '#F0F0E0' },
+    train:      { wall: '#C8C0B0', roof: 'flat', front: 'glass', canopy: '#4A5A6A', sign: '#1A4A8A', signText: '#FFFFFF' },
+    taxi:       { wall: '#B8B0A0', roof: 'flat', front: 'glass', sign: '#E8C030', signText: '#1A1A1A' },
+    dojo:       { wall: '#F0E8D8', wall2: '#5A3A22', roof: 'kawara', front: 'sliding', sign: '#3A2414', signText: '#F0E0C0' },
+    mountain:   { wall: '#6A4A2A', wall2: '#4A321A', roof: 'thatch', front: 'sliding', sign: '#3A2414', signText: '#F0E0C0' },
+    street:     { wall: '#C8B490', wall2: '#5A4030', roof: 'kawara', front: 'sliding', sign: '#3A2A18', signText: '#F0E0C0' },
+  };
 
-  // Shared backdrop elements (sky, ground, road) for any zone
-  function baseBackdrop(seed) {
-    // Use seed to vary mountains/clouds slightly
-    const mOff = (seed * 37) % 40;
-    return [
-      { x: 0, y: 0, w: 320, h: 70, fill: '#4A78AA', type: 'sky' },
-      { x: (0 + mOff) % 60, y: 30, w: 60, h: 40, fill: '#5A7A5A', type: 'mountain' },
-      { x: (40 + mOff) % 320, y: 20, w: 80, h: 50, fill: '#4A6A4A', type: 'mountain' },
-      { x: (130 + mOff) % 320, y: 35, w: 50, h: 35, fill: '#5A7A5A', type: 'mountain' },
-      { x: (200 + mOff * 2) % 320, y: 25, w: 70, h: 45, fill: '#4A6A4A', type: 'mountain' },
-      { x: (260 + mOff) % 320, y: 35, w: 70, h: 35, fill: '#5A8A5A', type: 'mountain' },
-      { x: (50 + mOff * 3) % 280, y: 10, w: 30, h: 8, fill: '#C8D8E8', type: 'cloud' },
-      { x: (55 + mOff * 3) % 280, y: 8, w: 20, h: 6, fill: '#D8E8F8', type: 'cloud' },
-      { x: (180 + mOff * 2) % 300, y: 14, w: 24, h: 7, fill: '#C8D8E8', type: 'cloud' },
-      { x: 0, y: 70, w: 320, h: 130, fill: '#8A7858', type: 'ground' },
-      { x: 0, y: 115, w: 320, h: 24, fill: '#6A6A5A', type: 'road' },
-      { x: 0, y: 126, w: 320, h: 2, fill: '#8A8A6A', type: 'road_line' },
-      // Vertical side road (varied position)
-      { x: 148, y: 70, w: 24, h: 130, fill: '#6A6A5A', type: 'road' },
-      { x: 159, y: 70, w: 2, h: 130, fill: '#8A8A6A', type: 'road_line' },
-      // Grass
-      { x: 0, y: 70, w: 148, h: 45, fill: '#4A7838', type: 'grass' },
-      { x: 172, y: 70, w: 148, h: 45, fill: '#4A7838', type: 'grass' },
-      { x: 0, y: 139, w: 148, h: 61, fill: '#4A7838', type: 'grass' },
-      { x: 172, y: 139, w: 148, h: 61, fill: '#4A7838', type: 'grass' },
-      // Street lamps
-      { x: 46, y: 108, w: 2, h: 12, fill: '#4A4A4A', type: 'decor' },
-      { x: 44, y: 106, w: 6, h: 3, fill: '#CCCC88', type: 'decor' },
-      { x: 135, y: 108, w: 2, h: 12, fill: '#4A4A4A', type: 'decor' },
-      { x: 133, y: 106, w: 6, h: 3, fill: '#CCCC88', type: 'decor' },
-      { x: 240, y: 108, w: 2, h: 12, fill: '#4A4A4A', type: 'decor' },
-      { x: 238, y: 106, w: 6, h: 3, fill: '#CCCC88', type: 'decor' },
-      // Vending machine
-      { x: 175, y: 108, w: 6, h: 10, fill: '#2244AA', type: 'decor' },
-      { x: 176, y: 109, w: 4, h: 4, fill: '#AACCEE', type: 'decor' },
-    ];
+  function shopStyle(sc) {
+    const t = `${sc.id || ''} ${sc.en || ''} ${sc.jp || ''}`.toLowerCase();
+    if (/konbini|convenience|コンビニ/.test(t)) return 'konbini';
+    if (/love.?hotel|ラブホ/.test(t)) return 'night';
+    const bg = inferBackground(sc);
+    return SHOP_STYLES[bg] ? bg : 'street';
   }
 
-  // Generate a zone from a list of scenarios (up to 8)
-  function buildZone(scenarios, zoneIdx, zoneName) {
-    const buildings = [...baseBackdrop(zoneIdx)];
-    const npcs = [];
-    const collisions = [
-      { x: -10, y: -10, w: 340, h: 12 },  // top
-      { x: -10, y: 195, w: 340, h: 20 },  // bottom
-      { x: 175, y: 108, w: 6, h: 10 },    // vending machine
-      // No left/right walls — allow zone transitions
-    ];
-    const slots = [...BSLOTS_TOP, ...BSLOTS_BOT];
-    const npcYs = [NPC_TOP_Y, NPC_TOP_Y, NPC_TOP_Y, NPC_TOP_Y, NPC_BOT_Y, NPC_BOT_Y, NPC_BOT_Y, NPC_BOT_Y];
-    const npcDirs = ['down','down','down','down','up','up','up','up'];
-
-    scenarios.forEach((sc, i) => {
-      if (i >= 8) return;
-      const slot = slots[i];
-      const pal = BLDG_PALETTES[(zoneIdx * 3 + i * 7) % BLDG_PALETTES.length];
-      const isBottom = i >= 4;
-      const isPark = i === 7; // last bottom-right slot can be a park
-
-      if (isPark && sc) {
-        buildings.push({ x: slot.x, y: slot.y, w: slot.w, h: slot.h, fill: '#3A6828', type: 'park',
-          label: sc.jp, scenarioId: sc.id });
-        // Cherry tree
-        buildings.push({ x: slot.x + 20, y: slot.y - 2, w: 20, h: 16, fill: '#DD88AA', type: 'decor' });
-        buildings.push({ x: slot.x + 22, y: slot.y - 4, w: 16, h: 8, fill: '#EE99BB', type: 'decor' });
-        buildings.push({ x: slot.x + 28, y: slot.y + 14, w: 4, h: 16, fill: '#5A3A20', type: 'decor' });
-      } else if (sc) {
-        buildings.push({ x: slot.x, y: slot.y, w: slot.w, h: slot.h, fill: pal.fill, type: 'building',
-          roof: pal.roof, door: { x: slot.x + Math.floor(slot.w/2) - 6, y: slot.y + slot.h - 10, w: 12, h: 10 },
-          label: sc.jp, scenarioId: sc.id });
-      }
-
-      // Collision for building
-      if (sc) {
-        collisions.push({ x: slot.x, y: slot.y - (slot.y < 115 ? 4 : 0), w: slot.w, h: slot.h + (slot.y < 115 ? 4 : 0) });
-      }
-
-      // NPC
-      if (sc) {
-        const npcX = slot.x + Math.floor(slot.w / 2);
-        const npcY = npcYs[i];
-        // Extract character name only — never show descriptions
-        let charName = '';
-        if (sc.char) {
-          const before = sc.char.split(',')[0].trim();
-          // Only use it if it looks like a name (short, contains -san/-kun/-chan/etc or is capitalized name)
-          if (before.length <= 18 && !before.startsWith('A ') && !before.startsWith('An ') && !before.startsWith('The ')) {
-            charName = before;
-          }
-        }
-        if (!charName) charName = sc.jp; // fall back to Japanese place name
-        npcs.push({ x: npcX, y: npcY, scenarioId: sc.id, dir: npcDirs[i], label: charName });
-      }
-    });
-
-    return { buildings, npcs, collisions, name: zoneName || `Zone ${zoneIdx}` };
-  }
-
-  // ── Gather scenarios for zone 0 (favorites first) ──
-  function buildZone0() {
-    const favs = [...S.favorites];
-    // Fill remaining slots with hardcoded scenarios not in favorites
-    const favIds = new Set(favs.map(f => f.id));
-    const defaults = ['ramen_ichi','sento','konbini3','temple','kissa','furuhon','izakaya','hanami'];
-    const fillers = defaults.filter(id => !favIds.has(id)).map(id => SCENARIO_POOL.find(s => s.id === id)).filter(Boolean);
-    const allSc = [...favs, ...fillers].slice(0, 8);
-    const zone = buildZone(allSc, 0, '★ お気に入り通り — Favorites Street');
-    // Mark favorite buildings and NPCs
-    zone.buildings.forEach(b => { if (b.scenarioId && favIds.has(b.scenarioId)) b.isFav = true; });
-    zone.npcs.forEach(n => { if (favIds.has(n.scenarioId)) n.isFav = true; });
-    return zone;
-  }
-
-  // Build zone N (N >= 1) from remaining scenario pool
-  function buildZoneN(n) {
-    // Gather all scenarios not already used in other zones
-    const usedIds = new Set();
-    Object.values(rpg.zones).forEach(z => {
-      z.npcs.forEach(npc => usedIds.add(npc.scenarioId));
-    });
-    // Combine pool + generated scenarios, skip used
-    const pool = [...SCENARIO_POOL, ...S.scenarios].filter(s => !usedIds.has(s.id));
-    // Shuffle deterministically based on zone index
-    const shuffled = [...pool];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.abs((n * 7919 + i * 31) % (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    const zoneSc = shuffled.slice(0, 8);
-    const streetNames = [
-      '桜通り — Sakura Street', '神社通り — Shrine Avenue', '夜市 — Night Market',
-      '港町 — Harbor District', '下町 — Shitamachi', '学生街 — Student Quarter',
-      '温泉通り — Onsen Road', '商店街 — Shopping Arcade', '裏路地 — Back Alley',
-      '祭り通り — Festival Lane',
-    ];
-    return buildZone(zoneSc, n, streetNames[(n - 1) % streetNames.length]);
-  }
-
-  // Get or create zone
-  function getZone(idx) {
-    if (!rpg.zones[idx]) {
-      rpg.zones[idx] = idx === 0 ? buildZone0() : buildZoneN(idx);
-    }
-    return rpg.zones[idx];
-  }
-
-  // Current zone accessor
-  function currentZone() { return getZone(rpg.zoneIdx); }
+  // ── Full-body NPC looks (mirrors CHAR_SPRITES_HD archetypes) ──
+  const NPC_LOOKS = {
+    exec_man:     { skin: 'fair',   hair: 'grey',      style: 'short',     outfit: 'navy',         pants: '#22283A' },
+    salaryman:    { skin: 'medium', hair: 'black',     style: 'short',     outfit: 'blue',         pants: '#1E2433' },
+    student_boy:  { skin: 'light',  hair: 'darkbrown', style: 'messy',     outfit: 'hoodie_green', pants: '#3A4A6A' },
+    office_woman: { skin: 'fair',   hair: 'black',     style: 'long',      outfit: 'maroon',       skirt: '#2A2030' },
+    student_girl: { skin: 'light',  hair: 'brown',     style: 'twintails', outfit: 'purple',       skirt: '#2A3A5A' },
+    elder_man:    { skin: 'tan',    hair: 'white',     style: 'bald',      outfit: 'cardigan_tan', pants: '#4A4038', glasses: true },
+    elder_woman:  { skin: 'fair',   hair: 'grey',      style: 'bun',       outfit: 'kimono_teal',  skirt: '#194A46', long: true },
+    burly_man:    { skin: 'deep',   hair: 'black',     style: 'buzz',      outfit: 'work_orange',  pants: '#3A3A40', beard: true },
+    cool_woman:   { skin: 'tan',    hair: 'blonde',    style: 'bob',       outfit: 'teal',         pants: '#1A1A22' },
+    child:        { skin: 'light',  hair: 'brown',     style: 'bowl',      outfit: 'tee_orange',   pants: '#3A5A8A', child: true },
+  };
+  const HATS = {
+    chef_hat: { c: '#F4F4F0', tall: 2 }, police_cap: { c: '#1A2A6A' }, fishing_hat: { c: '#A89868', wide: true },
+    taxi_cap: { c: '#2A2A3A' }, top_hat: { c: '#1A1A1A', tall: 3, wide: true }, hard_hat: { c: '#E8C020' },
+    beret: { c: '#A02828' }, beanie: { c: '#C84848' }, baseball_cap: { c: '#2A5AA8' }, wide_hat: { c: '#D8C080', wide: true },
+  };
 
   // ── RPG Game State ──
   const rpg = {
     active: false,
     canvas: null,
     ctx: null,
-    player: { x: 160, y: 126, dir: 'down', frame: 0, walking: false, speed: 1.5 },
+    player: { x: 160, y: 150, dir: 'down', walking: false, speed: 1.1 },
     keys: {},
-    walkTimer: 0,
-    animFrame: 0,
+    walkDist: 0,
     nearNpc: null,
     inDialogue: false,
     showingDesc: false,
+    descNpc: null,
     dialogueState: null,
     score: 0,
     zoneIdx: 0,
-    zones: {},  // cached zone data by index
+    zones: {},
     speedMultiplier: 1,
-    npcSprites: {},
+    path: null,
+    pending: null,
+    doorArmed: true,
+    entering: false,
+    cursorMode: 'walk',
+    hover: null,
+    timeOverride: null,
+    walkers: [],
+    particles: [],
+    view: null,
+    labelZone: null,
+    npcTag: null,
+    lastT: 0,
   };
 
-  // ── Render an NPC sprite from scenario data ──
-  function renderNpcToImageData(sc) {
-    if (!sc?.voice) return null;
-    const baseType = HD_TO_LEGACY[VOICE_SPRITE_MAP[sc.voice]] || 'adult_male';
-    const sp = CHAR_SPRITES[baseType];
-    const acc = inferAccessory(sc);
-    let mod = {};
-    if (acc === 'chef_hat') {
-      mod = baseType === 'mature_male'
-        ? {hatRows:['....KKKKKKKK....','...KKSSSSSSSKK..'], hatColor:'#F0F0F0', hatHl:'#D8D8D8'}
-        : {hatRows:['..KKKKKKKKKKKK..','..KSSSSSSSSSSK..'], hatColor:'#F0F0F0', hatHl:'#D8D8D8'};
-    } else if (acc) {
-      mod = ACCESSORY_KIT[acc] || {};
-    }
-    let rows = [...sp.pixels];
-    if (mod.hatRows) { rows[0] = mod.hatRows[0]; rows[1] = mod.hatRows[1]; }
-    const cm = {
-      '.':null,'S':'#EFC090','s':'#C89060',
-      'H':sp.hair,'h':sp.hairHl,
-      'K':mod.hatColor||sp.hair,'k':mod.hatHl||sp.hairHl,
-      'E':'#1A0800','W':'#F8F8F8','m':'#8B3030','n':'#D09060',
-      'B':sp.shirt,'b':sp.shirtHl,
+  // ── Sprites: player + full-body NPCs built from the same 16×24 template ──
+  function rowsToCanvas(rows, pal) {
+    const c = document.createElement('canvas');
+    c.width = rows[0].length; c.height = rows.length;
+    const g = c.getContext('2d');
+    rows.forEach((row, y) => [...row].forEach((ch, x) => {
+      const col = pal[ch];
+      if (col) { g.fillStyle = col; g.fillRect(x, y, 1, 1); }
+    }));
+    return c;
+  }
+
+  function buildPlayerSprites() {
+    const set = {};
+    for (const dir in PLAYER_FRAMES) set[dir] = PLAYER_FRAMES[dir].map(f => rowsToCanvas(f, PLAYER_COLORS));
+    return set;
+  }
+
+  function styleRows(frame, look, hat, dir, blink) {
+    let g = frame.map(r => [...r].map(ch => {
+      if (ch === 'G') return look.glasses ? 'G' : 'S';
+      if (ch === 'J') return look.beard ? 'H' : 'S';
+      if (ch === 'E' && blink) return 'S';
+      return ch;
+    }));
+    const set = (x, y, v, only) => {
+      const r = g[y];
+      if (r && x >= 0 && x < r.length && (!only || only.includes(r[x]))) r[x] = v;
     };
-    return { rows, cm, overlay: mod.overlay || [] };
-  }
-
-  // ── Draw a pixel sprite on canvas ──
-  // ── Crisp pixel text — no anti-aliasing ──
-  const _txtCache = {};
-  function drawCrispText(ctx, text, cx, cy, font, hexColor) {
-    const key = text + '|' + font + '|' + hexColor;
-    if (!_txtCache[key]) {
-      const tmp = document.createElement('canvas');
-      const tc = tmp.getContext('2d');
-      tc.font = font;
-      const m = tc.measureText(text);
-      const w = Math.ceil(m.width) + 2;
-      const h = parseInt(font) + 4;
-      tmp.width = w; tmp.height = h;
-      tc.font = font;
-      tc.fillStyle = hexColor;
-      tc.textBaseline = 'top';
-      tc.fillText(text, 1, 1);
-      // Threshold — snap to fully opaque or fully transparent
-      const img = tc.getImageData(0, 0, w, h);
-      const d = img.data;
-      const r = parseInt(hexColor.slice(1,3),16)||255;
-      const g = parseInt(hexColor.slice(3,5),16)||255;
-      const b = parseInt(hexColor.slice(5,7),16)||255;
-      for (let i = 0; i < d.length; i += 4) {
-        if (d[i+3] > 100) { d[i]=r; d[i+1]=g; d[i+2]=b; d[i+3]=255; }
-        else { d[i]=0; d[i+1]=0; d[i+2]=0; d[i+3]=0; }
-      }
-      tc.putImageData(img, 0, 0);
-      _txtCache[key] = tmp;
-    }
-    const bmp = _txtCache[key];
-    ctx.drawImage(bmp, Math.round(cx - bmp.width / 2), Math.round(cy));
-  }
-
-  function drawPixelSprite(ctx, data, x, y, scale) {
-    if (!data) return;
-    const { rows, cm, overlay } = data;
-    rows.forEach((row, ry) => {
-      [...row].forEach((ch, rx) => {
-        const c = cm[ch];
-        if (c) {
-          ctx.fillStyle = c;
-          ctx.fillRect(Math.floor(x + rx * scale), Math.floor(y + ry * scale), scale, scale);
+    const back = dir === 'left' ? [10, 11] : [4, 5];
+    switch (look.style) {
+      case 'bald':
+        for (let y = 0; y < (dir === 'up' ? 6 : 2); y++) g[y] = g[y].map(ch => ch === 'H' ? 'S' : ch);
+        break;
+      case 'long': case 'bob': {
+        const end = look.style === 'long' ? 14 : 10;
+        for (let y = 2; y <= end; y++) {
+          if (dir === 'down') {
+            set(3, y, 'H', '.'); set(12, y, 'H', '.');
+            if (y >= 10) { set(4, y, 'H', '.B'); set(11, y, 'H', '.B'); }
+          } else if (dir === 'up') {
+            for (let x = 3; x <= 12; x++) set(x, y, 'H', '.Bb');
+          } else back.forEach(x => set(x, y, 'H', '.Bb'));
         }
+        break;
+      }
+      case 'twintails':
+        for (let y = 3; y <= 10; y++) {
+          if (dir === 'down' || dir === 'up') [2, 3, 12, 13].forEach(x => set(x, y, 'H', '.'));
+          else set(dir === 'left' ? 12 : 3, y, 'H', '.');
+        }
+        break;
+      case 'messy': set(5, 0, 'H', '.'); set(10, 0, 'H', '.'); set(3, 1, 'H', '.'); break;
+      case 'bowl': if (dir === 'down') for (let x = 5; x <= 10; x++) set(x, 2, 'H'); break;
+    }
+    if (look.skirt) {
+      for (let y = 17; y <= 19; y++) g[y] = g[y].map(ch => ch === 'P' ? 'L' : ch);
+      for (let y = 20; y < g.length; y++) {
+        g[y] = g[y].map(ch => ch === 'P' ? (look.long ? 'L' : 'S') : ch);
+        if (look.long) {
+          const r = g[y], a = r.findIndex(c => c !== '.'), b = r.length - 1 - [...r].reverse().findIndex(c => c !== '.');
+          if (a >= 0) for (let x = a; x <= b; x++) if (r[x] === '.') r[x] = 'L';
+        }
+      }
+    }
+    if (look.child) g = g.filter((_, y) => y !== 12 && y !== 15 && y !== 18);
+    if (hat) {
+      for (let y = 0; y < 2; y++) g[y] = g[y].map(ch => ch === 'H' || ch === 'S' ? 'K' : ch);
+      if (hat.wide) for (let x = 2; x <= 13; x++) set(x, 1, 'K');
+      for (let i = 0; i < (hat.tall || 0); i++) g.unshift([...(hat.tall >= 3 ? '......KKKK......' : '.....KKKKKK.....')]);
+    } else if (look.style === 'bun') g.unshift([...'.......HH.......']);
+    return g.map(r => r.join(''));
+  }
+
+  const spriteCache = {};
+  function spriteSet(key, look, hat) {
+    if (spriteCache[key]) return spriteCache[key];
+    const sk = SKIN[look.skin] || SKIN.fair, hr = HAIR[look.hair] || HAIR.black, of = OUTFIT[look.outfit] || OUTFIT.blue;
+    const pal = {
+      '.': null, S: sk.b, n: sk.s, m: '#9A4A40', E: '#1A0E08', H: hr.b, G: '#2A2A2A',
+      B: of.b, b: of.s, P: look.pants || '#2A2A34', L: look.skirt || of.s, s: '#1E1612', K: hat ? hat.c : '#FFFFFF',
+    };
+    const set = {};
+    for (const dir of ['down', 'up', 'left', 'right']) {
+      set[dir] = PLAYER_FRAMES[dir].map(f => rowsToCanvas(styleRows(f, look, hat, dir, false), pal));
+      set[dir + '_blink'] = rowsToCanvas(styleRows(PLAYER_FRAMES[dir][0], look, hat, dir, true), pal);
+    }
+    return spriteCache[key] = set;
+  }
+
+  function npcSprites(sc) {
+    const type = VOICE_SPRITE_MAP[sc.voice] || 'salaryman';
+    let look = NPC_LOOKS[type] || NPC_LOOKS.salaryman;
+    const acc = inferAccessory(sc);
+    if (acc === 'tonsure') look = { ...look, style: 'bald' };
+    if (acc === 'sunglasses') look = { ...look, glasses: true };
+    return spriteSet(type + '|' + (acc || ''), look, HATS[acc] || null);
+  }
+
+  function npcName(sc) {
+    // Only use the part before the first comma if it looks like a name, never a description
+    if (sc.char) {
+      const before = sc.char.split(',')[0].trim();
+      if (before.length <= 18 && !/^(A|An|The) /.test(before)) return before;
+    }
+    return sc.jp;
+  }
+
+  // ── Zone generation ──
+  const FAV_DEFAULTS = ['ramen_ichi', 'sento', 'konbini3', 'temple', 'kissa', 'furuhon', 'izakaya', 'hanami'];
+  function favZoneCount() { return Math.max(1, Math.ceil(S.favorites.length / SHOPS_PER_ZONE)); }
+
+  function usedScenarioIds() {
+    const used = new Set();
+    Object.values(rpg.zones).forEach(z => z.shops.forEach(s => used.add(s.sc.id)));
+    return used;
+  }
+
+  function zonePlan(idx) {
+    const favIds = new Set(S.favorites.map(f => f.id));
+    const fzc = favZoneCount();
+    const used = usedScenarioIds();
+    if (idx < fzc) {
+      const list = S.favorites.slice(idx * SHOPS_PER_ZONE, (idx + 1) * SHOPS_PER_ZONE);
+      FAV_DEFAULTS.map(id => SCENARIO_POOL.find(s => s.id === id))
+        .filter(s => s && !favIds.has(s.id) && !used.has(s.id))
+        .forEach(s => { if (list.length < SHOPS_PER_ZONE) list.push(s); });
+      const name = idx === 0 ? '★ お気に入り通り — Favorites Street' : `★ お気に入り通り ${idx + 1} — Favorites Street`;
+      return { list, favIds, street: { name, theme: 'shotengai' } };
+    }
+    const byId = new Map();
+    [...SCENARIO_POOL, ...S.scenarios].forEach(s => { if (!byId.has(s.id)) byId.set(s.id, s); });
+    let pool = [...byId.values()].filter(s => !used.has(s.id) && !favIds.has(s.id));
+    if (!pool.length) pool = [...byId.values()].filter(s => !favIds.has(s.id));
+    const n = idx - fzc;
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.abs((idx * 7919 + i * 31) % (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    return { list: pool.slice(0, SHOPS_PER_ZONE), favIds, street: STREETS[n % STREETS.length] };
+  }
+
+  function buildZone(idx) {
+    const { list, favIds, street } = zonePlan(idx);
+    const theme = THEMES[street.theme] || THEMES.shotengai;
+    const rand = mulberry32(idx * 9973 + 17);
+    const zone = {
+      idx, name: street.name, theme, shops: [], npcs: [], props: [],
+      fx: [], lights: [], steamSrc: [], stars: [], petals: !!theme.petals, water: theme.front === 'water',
+      walkBot: theme.front === 'water' ? 183 : 196, bg: null, control: null,
+    };
+    list.forEach((sc, i) => {
+      const slot = SHOP_SLOTS[i];
+      const style = shopStyle(sc);
+      const flip = (i + idx) % 2 === 1;
+      const doorW = style === 'temple' ? 18 : 14;
+      const doorX = flip ? slot.x + slot.w - 14 - doorW : slot.x + 14;
+      const h = style === 'festival' ? 46 : style === 'park' ? 40
+        : style === 'office' ? 74 + Math.floor(rand() * 10) : 54 + Math.floor(rand() * 16);
+      const shop = {
+        sc, style, isFav: favIds.has(sc.id), x: slot.x, w: slot.w, top: FACADE_BASE - h, label: sc.jp,
+        heart: /love.?hotel|ラブホ/i.test(`${sc.id} ${sc.en} ${sc.jp}`),
+        door: { x: doorX, y: FACADE_BASE - 20, w: doorW, h: 20 },
+        sign: style === 'festival'
+          ? { x: slot.x + 8, y: FACADE_BASE - 46, w: slot.w - 16, h: 9 }
+          : style === 'park'
+            ? { x: slot.x + 10, y: FACADE_BASE - 21, w: slot.w - 20, h: 9 }
+            : { x: slot.x + 3, y: FACADE_BASE - 34, w: slot.w - 6, h: 9 },
+      };
+      zone.shops.push(shop);
+      zone.npcs.push({
+        sc, scenarioId: sc.id, shop, x: flip ? slot.x + 18 : slot.x + slot.w - 18, y: NPC_Y,
+        dir: 'down', lookDir: 'down', isFav: shop.isFav, label: npcName(sc), sprites: npcSprites(sc),
+        nextBlink: 0, blinkUntil: 0, nextLook: 0,
       });
     });
-    overlay.forEach(({ x: ox, y: oy, c }) => {
-      ctx.fillStyle = c;
-      ctx.fillRect(Math.floor(x + ox * scale), Math.floor(y + oy * scale), scale, scale);
+    buildProps(zone, rand);
+    buildControl(zone);
+    return zone;
+  }
+
+  function getZone(idx) {
+    if (!rpg.zones[idx]) rpg.zones[idx] = buildZone(idx);
+    return rpg.zones[idx];
+  }
+  function currentZone() { return getZone(rpg.zoneIdx); }
+
+  // ── Props: static sprites with a baseline for depth sorting ──
+  const propCache = {};
+  function propImage(key, w, h, paint) {
+    if (propCache[key]) return propCache[key];
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    paint(c.getContext('2d'));
+    return propCache[key] = c;
+  }
+
+  function makeProp(kind, x, y, rand) {
+    const p = { kind, x, y, lights: [] };
+    switch (kind) {
+      case 'pole':
+        p.img = propImage('pole', 12, 104, g => {
+          px(g, 5, 2, 2, 102, '#5E5248'); px(g, 6, 2, 1, 102, '#7A6C60');
+          px(g, 0, 6, 12, 2, '#4A4038'); px(g, 1, 4, 1, 2, '#D8D8D0'); px(g, 10, 4, 1, 2, '#D8D8D0');
+          px(g, 7, 22, 4, 8, '#8A8E90'); px(g, 7, 22, 4, 1, '#A8ACAE');
+          for (let yy = 40; yy < 96; yy += 8) px(g, (yy / 8) % 2 ? 4 : 7, yy, 1, 1, '#3A3028');
+          px(g, 4, 70, 4, 6, '#E8E0C8'); px(g, 5, 72, 2, 1, '#3A6AA8');
+        });
+        p.ox = -6; p.oy = -104;
+        p.block = { x: x - 2, y: y - 2, w: 4, h: 3 };
+        p.look = ['電柱 (denchū)', 'A utility pole, tangled with wires. Very Japanese.'];
+        break;
+      case 'vending': {
+        const body = ['#D83A30', '#2A5AB8', '#E8E8E0'][Math.floor(rand() * 3)];
+        p.img = propImage('vending' + body, 10, 20, g => {
+          px(g, 0, 0, 10, 20, body); px(g, 0, 0, 10, 1, shade(body, 30));
+          px(g, 1, 2, 8, 8, '#CFE4F0');
+          for (let r = 0; r < 3; r++) for (let k = 0; k < 4; k++) px(g, 2 + k * 2, 3 + r * 3, 1, 2, SHELF[(r * 4 + k) % SHELF.length]);
+          px(g, 1, 11, 8, 1, '#F0E060'); px(g, 2, 14, 6, 3, '#1A1A1A'); px(g, 1, 18, 8, 2, shade(body, -40));
+        });
+        p.ox = -5; p.oy = -20;
+        p.block = { x: x - 5, y: y - 3, w: 10, h: 4 };
+        p.look = ['自動販売機 (jidōhanbaiki)', 'Hot and cold drinks for ¥130. Japan has over four million of these.'];
+        p.lights.push({ type: 'glow', x, y: y - 14, r: 12, c: '#C8E8FF' });
+        break;
+      }
+      case 'lamp':
+        p.img = propImage('lamp', 8, 34, g => {
+          px(g, 3, 4, 2, 30, '#3A3E44'); px(g, 3, 4, 1, 30, '#5A5E66');
+          px(g, 1, 2, 6, 2, '#2A2E34'); px(g, 1, 4, 6, 2, '#E8E4C8'); px(g, 2, 31, 4, 3, '#2A2E34');
+        });
+        p.ox = -4; p.oy = -34;
+        p.block = { x: x - 2, y: y - 2, w: 4, h: 3 };
+        p.look = ['街灯 (gaitō)', 'A street lamp. Moths will gather here tonight.'];
+        p.lights.push({ type: 'glow', x, y: y - 29, r: 16, c: '#FFE0A0' }, { type: 'pool', x, y, r: 18, c: '#FFE0A0' });
+        break;
+      case 'rail':
+        p.img = propImage('rail', 40, 8, g => {
+          px(g, 0, 2, 2, 6, '#8A8E92'); px(g, 38, 2, 2, 6, '#8A8E92');
+          px(g, 0, 1, 40, 2, '#E8ECEC'); px(g, 0, 3, 40, 1, '#A8ACAC'); px(g, 0, 5, 40, 1, '#C8CCCC');
+        });
+        p.ox = -20; p.oy = -8;
+        p.block = { x: x - 20, y: y - 3, w: 40, h: 4 };
+        p.look = ['ガードレール', 'A guard rail, freshly painted.'];
+        break;
+      case 'sakura':
+        p.img = propImage('sakura', 44, 48, g => {
+          px(g, 20, 26, 4, 22, '#5A3A28'); px(g, 21, 26, 1, 22, '#7A5238');
+          px(g, 15, 24, 5, 2, '#5A3A28'); px(g, 24, 22, 6, 2, '#5A3A28');
+          [[22, 14, 13], [10, 19, 9], [34, 19, 9], [15, 8, 8], [29, 8, 8]].forEach(([cx, cy, r]) => blob(g, cx, cy, r, ['#F0A8C0', '#D888A8', '#FCD0DC']));
+        });
+        p.ox = -22; p.oy = -48;
+        p.block = { x: x - 2, y: y - 3, w: 4, h: 3 };
+        p.look = ['桜 (sakura)', 'A cherry tree in full bloom. Petals drift on the breeze.'];
+        break;
+      case 'toro':
+        p.img = propImage('toro', 12, 22, g => {
+          px(g, 5, 0, 2, 1, '#9A9A94'); px(g, 2, 1, 8, 2, '#9A9A94'); px(g, 0, 3, 12, 3, '#8A8A84');
+          px(g, 3, 6, 6, 5, '#7A7A74'); px(g, 4, 7, 4, 3, '#2A2A28');
+          px(g, 2, 11, 8, 2, '#8A8A84'); px(g, 4, 13, 4, 6, '#7A7A74'); px(g, 1, 19, 10, 3, '#8A8A84');
+        });
+        p.ox = -6; p.oy = -22;
+        p.block = { x: x - 5, y: y - 3, w: 10, h: 4 };
+        p.look = ['灯籠 (tōrō)', 'A stone lantern, mossy at the base.'];
+        p.lights.push({ type: 'glow', x, y: y - 13, r: 10, c: '#FFC870' });
+        break;
+      case 'plant': {
+        const leaf = ['#3A7A3A', '#4A8A2A', '#2A6A4A'][Math.floor(rand() * 3)];
+        p.img = propImage('plant' + leaf, 9, 12, g => {
+          px(g, 1, 7, 7, 5, '#B05A3A'); px(g, 0, 7, 9, 1, '#C86A48');
+          blob(g, 4, 4, 3, [leaf, shade(leaf, -25), shade(leaf, 30)]);
+        });
+        p.ox = -4; p.oy = -12;
+        p.block = { x: x - 4, y: y - 3, w: 8, h: 3 };
+        p.look = ['植木鉢 (uekibachi)', 'Potted plants, carefully tended by someone in the neighbourhood.'];
+        break;
+      }
+      case 'bike': {
+        const frame = ['#C83A3A', '#3A6AC8', '#E8E8E0', '#3A9A5A'][Math.floor(rand() * 4)];
+        p.img = propImage('bike' + frame, 16, 10, g => {
+          [[0, 2], [8, 2]].forEach(([ox, oy]) => {
+            px(g, ox + 1, oy + 1, 6, 1, '#2A2A2A'); px(g, ox + 1, oy + 7, 6, 1, '#2A2A2A');
+            px(g, ox, oy + 2, 1, 5, '#2A2A2A'); px(g, ox + 7, oy + 2, 1, 5, '#2A2A2A');
+          });
+          px(g, 4, 6, 8, 1, frame); px(g, 7, 2, 1, 5, frame); px(g, 11, 2, 1, 5, frame);
+          px(g, 6, 1, 3, 1, '#1A1A1A'); px(g, 10, 1, 3, 1, '#4A4A4A'); px(g, 12, 2, 4, 3, '#A8A8A8');
+        });
+        p.ox = -8; p.oy = -10;
+        p.block = { x: x - 7, y: y - 2, w: 14, h: 3 };
+        p.look = ['自転車 (jitensha)', 'A mamachari with a front basket. Nobody bothers to lock it.'];
+        break;
+      }
+      case 'bollard':
+        p.img = propImage('bollard', 6, 8, g => {
+          px(g, 1, 2, 4, 6, '#3A3A40'); px(g, 0, 0, 6, 3, '#4A4A52'); px(g, 1, 0, 4, 1, '#6A6A72');
+        });
+        p.ox = -3; p.oy = -8;
+        p.block = { x: x - 3, y: y - 2, w: 6, h: 3 };
+        p.look = ['係船柱 (keisenchū)', 'A mooring post. The air smells of salt and diesel.'];
+        break;
+    }
+    return p;
+  }
+
+  function buildProps(zone, rand) {
+    const th = zone.theme, P = zone.props;
+    GAP_XS.forEach((x, i) => P.push(makeProp(i === 1 ? 'vending' : 'pole', x, i === 1 ? 120 : 116, rand)));
+    if (th.front !== 'stone') [40, 280].forEach(x => P.push(makeProp('lamp', x, 182, rand)));
+    if (th.front === 'rail') [34, 78, 122, 198, 242, 286].forEach(x => P.push(makeProp('rail', x, 197, rand)));
+    if (th.front === 'sakura') [72, 248].forEach(x => P.push(makeProp('sakura', x, 192, rand)));
+    if (th.front === 'stone') [52, 268].forEach(x => P.push(makeProp('toro', x, 188, rand)));
+    if (th.front === 'plants') [22, 31, 118, 202, 289, 298].forEach(x => P.push(makeProp('plant', x, 195, rand)));
+    if (th.front === 'bikes') [100, 114, 128, 214].forEach(x => P.push(makeProp('bike', x, 193, rand)));
+    if (th.front === 'water') [70, 160, 250].forEach(x => P.push(makeProp('bollard', x, 184, rand)));
+  }
+
+  // ── Control screen: 0 = blocked, 1 = walkable, 2+n = door trigger for shop n ──
+  function buildControl(zone) {
+    const c = new Uint8Array(VIRT_W * VIRT_H);
+    const fill = (x, y, w, h, v) => {
+      for (let yy = Math.max(0, y); yy < Math.min(VIRT_H, y + h); yy++)
+        c.fill(v, yy * VIRT_W + Math.max(0, x), yy * VIRT_W + Math.min(VIRT_W, x + w));
+    };
+    fill(0, WALK_TOP, VIRT_W, zone.walkBot - WALK_TOP + 1, 1);
+    zone.shops.forEach((s, i) => fill(s.door.x, FACADE_BASE + 1, s.door.w, WALK_TOP - FACADE_BASE - 1, 2 + i));
+    zone.props.forEach(p => p.block && fill(p.block.x, p.block.y, p.block.w, p.block.h, 0));
+    zone.control = c;
+  }
+
+  function ctrlAt(zone, x, y) {
+    x = Math.round(x); y = Math.round(y);
+    if (x < 0 || y < 0 || x >= VIRT_W || y >= VIRT_H) return 0;
+    return zone.control[y * VIRT_W + x];
+  }
+
+  function npcBlocks(zone, x, y) {
+    return zone.npcs.some(n => Math.abs(x - n.x) < 6 && Math.abs(y - n.y) < 3);
+  }
+
+  function canMove(nx, ny) {
+    const z = currentZone();
+    if (!ctrlAt(z, nx - 2, ny) || !ctrlAt(z, nx + 2, ny)) return false;
+    return !npcBlocks(z, nx, ny);
+  }
+
+  // ── Background painting (the "visual screen"), cached per zone ──
+  function blob(g, cx, cy, r, cols) {
+    for (let y = -r; y <= r; y++) for (let x = -r - 2; x <= r + 2; x++) {
+      if ((x / (r + 2)) ** 2 + (y / r) ** 2 > 1) continue;
+      let c = cols[0];
+      if (y > r * 0.3 && ((x + y) & 1)) c = cols[1];
+      else if (y < -r * 0.4 && (x * 3 + y) % 4 === 0) c = cols[2];
+      px(g, Math.round(cx + x), Math.round(cy + y), 1, 1, c);
+    }
+  }
+
+  function cloud(g, cx, cy, r) {
+    const puffs = [[0, 0, r], [-r * 0.9, r * 0.25, r * 0.6], [r * 0.95, r * 0.25, r * 0.65], [r * 0.35, -r * 0.3, r * 0.6]];
+    for (let y = Math.floor(cy - r); y <= cy + r * 0.7; y++) for (let x = Math.floor(cx - r * 1.7); x <= cx + r * 1.7; x++) {
+      if (!puffs.some(([ox, oy, pr]) => ((x - cx - ox) / pr) ** 2 + ((y - cy - oy) / (pr * 0.55)) ** 2 <= 1)) continue;
+      px(g, x, y, 1, 1, y - cy > r * 0.15 ? ((x + y) & 1 ? '#D2DEEA' : '#E4ECF4') : '#F6F9FC');
+    }
+  }
+
+  const SKY = ['#4E7EC0', '#5C8CC8', '#6C9AD0', '#7EAAD8', '#92BADF', '#A8CAE6', '#BCD6EA'];
+  function paintSky(g, rand) {
+    px(g, 0, 0, VIRT_W, FACADE_BASE, SKY[SKY.length - 1]);
+    SKY.forEach((c, i) => px(g, 0, i * 11, VIRT_W, 11, c));
+    SKY.forEach((c, i) => { if (i) dither(g, 0, i * 11 - 2, VIRT_W, 2, SKY[i - 1]); });
+    for (let i = 0; i < 3; i++) cloud(g, 20 + rand() * 280, 8 + rand() * 22, 9 + rand() * 10);
+  }
+
+  function ridge(g, base, amp, f, ph, c) {
+    for (let x = 0; x < VIRT_W; x++) {
+      const y = Math.round(base - amp * (0.6 * Math.sin(x * f + ph) + 0.3 * Math.sin(x * f * 2.3 + ph * 1.7) + 0.1 * Math.sin(x * f * 5.1)));
+      px(g, x, y, 1, FACADE_BASE - y, c);
+    }
+  }
+
+  function paintBackdrop(g, kind, rand, zone) {
+    const ph = rand() * 10;
+    if (kind === 'mountains' || kind === 'pagoda' || kind === 'sea') ridge(g, 58, 18, 0.018, ph, '#8EA4BE');
+    if (kind === 'mountains' || kind === 'pagoda') ridge(g, 74, 14, 0.03, ph * 2, '#6A8A78');
+    if (kind === 'pagoda') {
+      const cx = 40 + Math.floor(rand() * 240);
+      px(g, cx, 16, 1, 10, '#4A4A5A');
+      for (let i = 0; i < 5; i++) {
+        const y = 26 + i * 9, hw = 7 + i * 2;
+        px(g, cx - hw + 3, y + 2, (hw - 3) * 2 + 1, 7, '#5A5A6A');
+        px(g, cx - hw, y, hw * 2 + 1, 2, '#3E3E4C');
+        px(g, cx - hw - 1, y - 1, 1, 1, '#3E3E4C'); px(g, cx + hw + 1, y - 1, 1, 1, '#3E3E4C');
+      }
+    }
+    if (kind === 'sea') {
+      px(g, 0, 64, VIRT_W, FACADE_BASE - 64, '#4A7AA4');
+      for (let i = 0; i < 60; i++) px(g, Math.floor(rand() * VIRT_W), 66 + Math.floor(rand() * 40), 2 + Math.floor(rand() * 4), 1, '#7AA6C8');
+      const bx = 40 + Math.floor(rand() * 240);
+      px(g, bx, 70, 10, 2, '#F0F0F0'); px(g, bx + 3, 64, 1, 6, '#5A4A3A'); px(g, bx + 4, 64, 3, 4, '#E8E0D0');
+    }
+    if (kind === 'city') {
+      for (let x = -10; x < VIRT_W;) {
+        const w = 10 + Math.floor(rand() * 16), h = 30 + Math.floor(rand() * 40);
+        px(g, x, FACADE_BASE - h - 20, w, h + 20, '#9AA8BA');
+        x += w + Math.floor(rand() * 4);
+      }
+      for (let x = -6; x < VIRT_W;) {
+        const w = 14 + Math.floor(rand() * 18), h = 24 + Math.floor(rand() * 30), top = FACADE_BASE - 20 - h;
+        px(g, x, top, w, h + 20, '#7A889C');
+        for (let wy = top + 3; wy < FACADE_BASE - 24; wy += 4) for (let wx = x + 2; wx < x + w - 2; wx += 3) {
+          px(g, wx, wy, 1, 2, '#6A7890');
+          if (rand() < 0.25) zone.lights.push({ type: 'dot', x: wx, y: wy, w: 1, h: 2, c: '#F0D890' });
+        }
+        x += w + 2 + Math.floor(rand() * 6);
+      }
+    }
+  }
+
+  function kawara(g, x, y, w, h) {
+    px(g, x, y, w, h, '#3C4350');
+    for (let r = 1; r < h; r += 2) px(g, x, y + r, w, 1, '#4C5463');
+    for (let tx = x + 1; tx < x + w; tx += 3) px(g, tx, y + h - 1, 2, 1, '#252A32');
+    px(g, x, y, w, 1, '#2A2F38');
+  }
+
+  function templeRoof(g, x, top, w) {
+    for (let i = 0; i < 10; i++) {
+      const inset = Math.max(0, 8 - i);
+      px(g, x - 6 + inset, top - 10 + i, w + 12 - inset * 2, 1, i % 2 ? '#3A414C' : '#2E343E');
+    }
+    px(g, x - 8, top - 2, 2, 2, '#2E343E'); px(g, x + w + 6, top - 2, 2, 2, '#2E343E');
+    px(g, x - 2, top - 12, w + 4, 2, '#22272F');
+    px(g, x - 3, top - 14, 3, 3, '#C8A040'); px(g, x + w, top - 14, 3, 3, '#C8A040');
+  }
+
+  function thatch(g, x, top, w) {
+    for (let i = 0; i < 12; i++) {
+      const inset = Math.max(0, 10 - i);
+      px(g, x - 4 + inset, top - 11 + i, w + 8 - inset * 2, 1, '#8A6A3A');
+    }
+    dither(g, x - 4, top - 4, w + 8, 4, '#6A4E2A');
+    px(g, x - 4, top, w + 8, 1, '#4A3418');
+  }
+
+  function awning(g, x, y, w, cols) {
+    for (let i = 0; i < w; i++) {
+      const c = cols[Math.floor(i / 3) % 2];
+      px(g, x + i, y, 1, 4, c);
+      if (i % 2 === 0) px(g, x + i, y + 4, 1, 1, c);
+    }
+    px(g, x, y, w, 1, shade(cols[0], -30));
+  }
+
+  function win(g, zone, rand, x, y, w, h, shoji) {
+    px(g, x - 1, y - 1, w + 2, h + 2, '#2A2420');
+    if (shoji) {
+      px(g, x, y, w, h, '#E0D6BC');
+      for (let lx = x + 2; lx < x + w; lx += 3) px(g, lx, y, 1, h, '#8A7A60');
+      px(g, x, y + Math.floor(h / 2), w, 1, '#8A7A60');
+    } else {
+      px(g, x, y, w, h, '#4A5A6A');
+      px(g, x, y, 2, 1, '#8AA0B8'); px(g, x, y + 1, 1, 1, '#8AA0B8');
+      px(g, x + Math.floor(w / 2), y, 1, h, '#2A2420');
+    }
+    zone.lights.push({ type: 'win', x, y, w, h, c: shoji ? '#F8D890' : '#F0D080', on: rand() < 0.75, lat: shoji });
+  }
+
+  function paintSign(g, shop, st) {
+    const s = shop.sign, B = FACADE_BASE;
+    if (shop.style === 'park' || shop.style === 'festival') {
+      const postBot = shop.style === 'park' ? B - 6 : B - 38;
+      px(g, s.x + 3, s.y + s.h, 2, postBot - s.y - s.h, '#5A3A22');
+      px(g, s.x + s.w - 5, s.y + s.h, 2, postBot - s.y - s.h, '#5A3A22');
+    }
+    px(g, s.x - 1, s.y - 1, s.w + 2, s.h + 2, shop.isFav ? '#E8C050' : '#1A1410');
+    px(g, s.x, s.y, s.w, s.h, st.sign);
+    px(g, s.x, s.y, s.w, 1, shade(st.sign, 25));
+    shop.signLight = { type: 'sign', x: s.x, y: s.y, w: s.w, h: s.h, c: st.sign };
+  }
+
+  function paintPark(g, shop, rand, zone) {
+    const B = FACADE_BASE, { x, w, door } = shop;
+    const pink = /hanami|cherry|sakura|桜|花見/i.test(`${shop.sc.id} ${shop.sc.en} ${shop.sc.jp}`);
+    const cols = pink ? ['#F0A8C0', '#D888A8', '#FCD0DC'] : ['#4E8A3E', '#3A6E2E', '#6AA850'];
+    [[x + 14, 11], [x + w / 2, 14], [x + w - 14, 11]].forEach(([cx, r]) => {
+      px(g, Math.round(cx) - 1, B - 24, 3, 16, '#5A3A28');
+      blob(g, cx, B - 30, r, cols);
+    });
+    px(g, x, B - 10, w, 10, '#5A8A44');
+    px(g, x, B - 8, w, 6, '#36622A'); dither(g, x, B - 9, w, 2, '#4A7A36');
+    px(g, door.x, B - 9, door.w, 9, '#C0B090');
+    if (pink) zone.petals = true;
+  }
+
+  function paintStall(g, shop, st, zone) {
+    const B = FACADE_BASE, sx = shop.x + 6, sw = shop.w - 12;
+    px(g, sx, B - 34, sw, 22, '#2A1A14');
+    px(g, sx, B - 36, 2, 36, '#6A4A2E'); px(g, sx + sw - 2, B - 36, 2, 36, '#6A4A2E');
+    awning(g, sx - 3, B - 38, sw + 6, st.awning);
+    px(g, sx, B - 12, sw, 12, '#8A6038'); px(g, sx, B - 12, sw, 1, '#A87A4A');
+    for (let i = 0; i * 5 + 6 < sw; i++) px(g, sx + 3 + i * 5, B - 15, 3, 3, ['#E84020', '#F0F0F0', '#2A8AE0', '#F0C030'][i % 4]);
+    zone.fx.push({ kind: 'lantern', x: sx - 2, y: B - 32, c: st.lanterns }, { kind: 'lantern', x: sx + sw - 1, y: B - 32, c: st.lanterns });
+    zone.lights.push({ type: 'win', x: sx + 2, y: B - 32, w: sw - 4, h: 18, c: '#F0B060', on: true, big: true });
+  }
+
+  function paintShuttered(g, slot) {
+    const B = FACADE_BASE, top = B - 56;
+    px(g, slot.x, top, slot.w, 56, '#B8AC94');
+    kawara(g, slot.x - 3, top - 6, slot.w + 6, 7);
+    kawara(g, slot.x - 1, B - 25, slot.w + 2, 4);
+    px(g, slot.x + 4, B - 21, slot.w - 8, 21, '#9A9C9E');
+    for (let y = B - 20; y < B; y += 2) px(g, slot.x + 4, y, slot.w - 8, 1, '#7A7C7E');
+  }
+
+  function paintShop(g, shop, rand, zone) {
+    const st = SHOP_STYLES[shop.style] || SHOP_STYLES.street;
+    if (st.park) { paintPark(g, shop, rand, zone); paintSign(g, shop, st); return; }
+    if (shop.style === 'festival') { paintStall(g, shop, st, zone); paintSign(g, shop, st); return; }
+    const B = FACADE_BASE, { x, w, top, door: d } = shop;
+    const upperBot = B - 34, gy = B - 21;
+    const wood = st.roof === 'kawara' || st.roof === 'thatch';
+
+    px(g, x, top, w, B - top, st.wall);
+    if (wood) for (let bx = x + 2; bx < x + w; bx += 4) px(g, bx, top, 1, upperBot - top, shade(st.wall, -14));
+    else speckle(g, x, top, w, B - top, shade(st.wall, -10), rand, 0.05);
+    if (st.wall2 && wood) [x, x + w - 2].forEach(bx => px(g, bx, top, 2, B - top, st.wall2));
+
+    if (st.grid) {
+      for (let wy = top + 5; wy < upperBot - 6; wy += 9)
+        for (let wx = x + 5; wx < x + w - 8; wx += 10) win(g, zone, rand, wx, wy, 7, 6, false);
+    } else if (!st.neon && upperBot - top >= 16) {
+      const wy = top + Math.max(4, Math.floor((upperBot - top - 10) / 2));
+      win(g, zone, rand, x + 8, wy, 14, 9, wood);
+      win(g, zone, rand, x + w - 22, wy, 14, 9, wood);
+    }
+
+    if (st.roof === 'kawara') kawara(g, x - 3, top - 6, w + 6, 7);
+    else if (st.roof === 'temple') templeRoof(g, x, top, w);
+    else if (st.roof === 'thatch') thatch(g, x, top, w);
+    else {
+      px(g, x - 1, top - 3, w + 2, 3, shade(st.wall, -30)); px(g, x - 1, top - 3, w + 2, 1, shade(st.wall, 10));
+      if (rand() < 0.7) {
+        const ax = x + 6 + Math.floor(rand() * (w - 20));
+        px(g, ax, top - 9, 10, 6, '#B4B6B0'); px(g, ax + 1, top - 8, 4, 4, '#8A8C88');
+      }
+    }
+
+    // Ground floor
+    if (wood || st.roof === 'temple') px(g, x, gy, w, 21, st.roof === 'temple' ? st.wall : shade(st.wall, -18));
+    const doorLeft = d.x < x + w / 2;
+    const ox = doorLeft ? d.x + d.w + 4 : x + 4;
+    const ow = doorLeft ? x + w - 4 - ox : d.x - 4 - ox;
+    if (st.front === 'glass') {
+      px(g, x + 3, gy, w - 6, 21, '#2A2C30');
+      px(g, x + 4, gy + 1, w - 8, 19, st.glass || '#8FA8B8');
+      for (let sy = gy + 4; sy < B - 3; sy += 5)
+        for (let sx = x + 5; sx < x + w - 5; sx++) if (rand() < 0.5) px(g, sx, sy, 1, 2, SHELF[Math.floor(rand() * SHELF.length)]);
+      for (let mx = x + 3; mx < x + w - 3; mx += 12) px(g, mx, gy, 1, 21, '#3A3C40');
+      zone.lights.push({ type: 'win', x: x + 4, y: gy + 1, w: w - 8, h: 19, c: st.bright ? '#F8FFF8' : '#F0E0B0', on: true, big: true });
+    } else if (st.front === 'window') {
+      px(g, ox - 1, gy + 2, ow + 2, 15, '#2A2420'); px(g, ox, gy + 3, ow, 13, '#A8BCC4');
+      for (let sy = gy + 6; sy < gy + 15; sy += 4) {
+        px(g, ox, sy + 2, ow, 1, '#6A5A48');
+        for (let sx = ox + 1; sx < ox + ow - 1; sx += 2) if (rand() < 0.7) px(g, sx, sy, 1, 2, SHELF[Math.floor(rand() * SHELF.length)]);
+      }
+      px(g, ox, gy + 3, ow, 1, '#D0E0E8');
+      px(g, ox, B - 4, ow, 4, shade(st.wall, -40));
+      zone.lights.push({ type: 'win', x: ox, y: gy + 3, w: ow, h: 13, c: '#F0D8A0', on: true, big: true });
+    } else if (st.front === 'sliding' || st.front === 'noren') {
+      px(g, ox, gy + 2, ow, 15, '#2A1C12');
+      for (let bx = ox; bx < ox + ow; bx += 2) px(g, bx, gy + 2, 1, 15, '#8A6A44');
+      zone.lights.push({ type: 'win', x: ox, y: gy + 2, w: ow, h: 15, c: '#F8D890', on: rand() < 0.85, lat: true });
+    } else if (st.front === 'gate') {
+      px(g, d.x - 4, gy - 3, 3, 24, '#B02A1A'); px(g, d.x + d.w + 1, gy - 3, 3, 24, '#B02A1A');
+      px(g, d.x - 6, gy - 5, d.w + 12, 2, '#2A2420');
+      px(g, x, B - 5, w, 5, '#8A8680');
+    }
+    if (st.crates) for (let cx = ox; cx + 8 <= ox + ow; cx += 10) {
+      px(g, cx, B - 6, 8, 6, '#9A7A50'); px(g, cx + 1, B - 6, 6, 2, '#C8D0D8'); px(g, cx + 2, B - 6, 3, 1, '#E8ECF0');
+    }
+
+    // Door
+    px(g, d.x - 1, d.y - 1, d.w + 2, d.h + 1, '#1A140E');
+    if (st.front === 'glass') {
+      px(g, d.x, d.y, d.w, d.h, st.bright ? '#F4FAF8' : shade(st.glass || '#8FA8B8', 20));
+      px(g, d.x + Math.floor(d.w / 2), d.y, 1, d.h, '#3A3C40');
+    } else if (st.front === 'sliding') {
+      px(g, d.x, d.y, d.w, d.h, '#3A2A1C');
+      for (let bx = d.x + 1; bx < d.x + d.w; bx += 2) px(g, bx, d.y, 1, d.h, '#9A7A50');
+      px(g, d.x, d.y + 7, d.w, 1, '#9A7A50');
+    } else if (st.front === 'gate') {
+      px(g, d.x, d.y, d.w, d.h, '#1A1410');
+      px(g, d.x, d.y + d.h - 3, d.w, 1, '#6A6460'); px(g, d.x, d.y + d.h - 1, d.w, 1, '#8A8480');
+    } else {
+      px(g, d.x, d.y, d.w, d.h, '#7A5434');
+      dither(g, d.x, d.y + 10, d.w, d.h - 10, '#5A3A22');
+    }
+    zone.lights.push({ type: 'win', x: d.x, y: d.y, w: d.w, h: d.h, c: '#F0C878', on: true });
+
+    // Eaves, awnings, stripes
+    if (st.stripes) st.stripes.forEach((c, i) => px(g, x, B - 25 + i, w, 1, c));
+    else if (st.awning) awning(g, x + 1, B - 25, w - 2, st.awning);
+    else if (st.canopy) { px(g, x - 2, B - 25, w + 4, 3, st.canopy); px(g, x - 2, B - 22, w + 4, 1, shade(st.canopy, -30)); }
+    else if (wood || st.roof === 'temple') kawara(g, x - 1, B - 25, w + 2, 4);
+    else px(g, x + 1, B - 25, w - 2, 3, shade(st.wall, -35));
+
+    if (st.chimney) {
+      px(g, x + w - 12, top - 30, 7, 30, '#8A5A48');
+      for (let cy = top - 26; cy < top; cy += 6) px(g, x + w - 12, cy, 7, 1, '#6A4034');
+      px(g, x + w - 13, top - 32, 9, 2, '#5A3428');
+      zone.steamSrc.push({ x: x + w - 9, y: top - 33, rate: 0.6 });
+    }
+    if (st.steam) {
+      px(g, x + w - 13, top - 9, 6, 3, '#8A8A84');
+      zone.steamSrc.push({ x: x + w - 10, y: top - 10, rate: 0.3 });
+    }
+    if (st.front === 'noren') zone.fx.push({ kind: 'noren', x: d.x - 1, y: d.y, w: d.w + 2, h: 9, c: st.noren, c2: st.noren2 });
+    if (st.lanterns) zone.fx.push({ kind: 'lantern', x: d.x - 5, y: B - 20, c: st.lanterns }, { kind: 'lantern', x: d.x + d.w + 3, y: B - 20, c: st.lanterns });
+    if (st.neon) zone.fx.push({ kind: 'neon', x: x + 5, y: top + 3, w: w - 10, h: Math.max(8, Math.min(14, upperBot - top - 6)), colors: st.neon, heart: shop.heart });
+    paintSign(g, shop, st);
+  }
+
+  function paintGround(g, zone, rand) {
+    const B = FACADE_BASE, th = zone.theme;
+    const tiles = (y0, h, base, line) => {
+      px(g, 0, y0, VIRT_W, h, base);
+      for (let r = 0, y = y0; y < y0 + h; y += 5, r++) {
+        px(g, 0, y, VIRT_W, 1, line);
+        for (let x = (r % 2) * 7; x < VIRT_W; x += 14) px(g, x, y, 1, Math.min(5, y0 + h - y), line);
+      }
+    };
+    tiles(B, 19, '#B4AC98', '#9C9482');
+    px(g, 0, B, VIRT_W, 1, '#6A6252');
+    dither(g, 0, B + 1, VIRT_W, 2, '#8A8270');
+    px(g, 0, B + 19, VIRT_W, 2, '#5A5448');
+    for (let x = 0; x < VIRT_W; x += 4) px(g, x, B + 19, 2, 1, '#3A362E');
+
+    // Street paving: brick joints converge on the vanishing point
+    const y0 = B + 21, y1 = 176, joint = shade(th.pave[1], -22);
+    const rows = new Set();
+    for (let y = y0, step = 3; y < y1; step *= 1.15) { rows.add(Math.round(y)); y += step; }
+    let ri = 0;
+    for (let y = y0; y < y1; y++) {
+      if (rows.has(y)) { ri++; px(g, 0, y, VIRT_W, 1, joint); continue; }
+      const t = (y - VP.y) / (200 - VP.y);
+      let prev = null;
+      for (let x = 0; x < VIRT_W; x++) {
+        const ci = Math.floor((x - VP.x) / t / 16 + (ri % 2) * 0.5);
+        px(g, x, y, 1, 1, prev !== null && ci !== prev ? joint : ((ci + ri) & 1 ? th.pave[0] : th.pave[1]));
+        prev = ci;
+      }
+    }
+    speckle(g, 0, y0, VIRT_W, y1 - y0, shade(th.pave[1], -14), rand, 0.04);
+    if (th.vents) [100, 220].forEach(vx => {
+      px(g, vx - 4, 150, 9, 4, '#4A4844');
+      for (let i = 0; i < 9; i += 2) px(g, vx - 4 + i, 151, 1, 2, '#2A2826');
+      zone.steamSrc.push({ x: vx, y: 149, rate: 0.5 });
+    });
+
+    // Front kerb + sidewalk (or harbour edge)
+    px(g, 0, 176, VIRT_W, 2, '#C8C0AC'); px(g, 0, 178, VIRT_W, 1, '#7A7262');
+    tiles(179, 21, '#ACA490', '#958D7A');
+    px(g, 0, 180, VIRT_W, 3, '#D8B838');
+    for (let x = 0; x < VIRT_W; x += 2) px(g, x, 181, 1, 1, '#B89820');
+    if (zone.water) { px(g, 0, 184, VIRT_W, 2, '#8A8478'); px(g, 0, 186, VIRT_W, 14, '#2A5A80'); }
+  }
+
+  function paintWires(g, zone) {
+    const poles = zone.props.filter(p => p.kind === 'pole').map(p => p.x);
+    const pts = [-20, ...poles, VIRT_W + 20];
+    [[-5, 18], [5, 18], [0, 24]].forEach(([dx, wy]) => {
+      for (let i = 0; i < pts.length - 1; i++) {
+        const ax = pts[i] + dx, bx = pts[i + 1] + dx, sag = (bx - ax) * 0.06;
+        for (let x = Math.max(0, Math.ceil(ax)); x <= Math.min(VIRT_W - 1, bx); x++) {
+          const t = (x - ax) / (bx - ax);
+          px(g, x, Math.round(wy + sag * 4 * t * (1 - t)), 1, 1, '#2A2A2E');
+        }
+      }
     });
   }
 
-  // ── Draw player sprite ──
+  function paintLanternStrings(g, zone) {
+    const anchors = [-20, ...zone.props.filter(p => p.kind === 'pole').map(p => p.x), VIRT_W + 20];
+    for (let i = 0; i < anchors.length - 1; i++) {
+      const ax = anchors[i], bx = anchors[i + 1];
+      for (let x = Math.max(0, ax); x <= Math.min(VIRT_W - 1, bx); x++) {
+        const t = (x - ax) / (bx - ax), y = Math.round(30 + 12 * 4 * t * (1 - t));
+        px(g, x, y, 1, 1, '#3A2A1A');
+        if ((x - ax) % 12 === 6) zone.fx.push({ kind: 'lantern', x: x - 1, y: y + 2, c: Math.floor(x / 12) % 2 ? '#D83020' : '#F0E8D0', small: true });
+      }
+    }
+  }
+
+  function paintZone(zone) {
+    const cvs = document.createElement('canvas');
+    cvs.width = VIRT_W; cvs.height = VIRT_H;
+    const g = cvs.getContext('2d');
+    const rand = mulberry32(zone.idx * 7919 + 3);
+    zone.fx = []; zone.lights = []; zone.steamSrc = []; zone.stars = [];
+    paintSky(g, rand);
+    paintBackdrop(g, zone.theme.backdrop, rand, zone);
+    [[0, 6], [76, 9], [155, 10], [235, 9], [314, 6]].forEach(([ax, aw]) => {
+      px(g, ax, FACADE_BASE - 34, aw, 34, '#2E2A26');
+      dither(g, ax, FACADE_BASE - 34, aw, 6, '#3E3A34');
+    });
+    SHOP_SLOTS.forEach((slot, i) => zone.shops[i] ? paintShop(g, zone.shops[i], rand, zone) : paintShuttered(g, slot));
+    // Backdrop windows hidden behind the storefronts must not light up at night
+    const covers = SHOP_SLOTS.map((slot, i) => ({ x: slot.x - 6, w: slot.w + 12, top: (zone.shops[i] ? zone.shops[i].top : FACADE_BASE - 56) - 16 }));
+    zone.lights = zone.lights.filter(l => l.type !== 'dot' || (l.y < FACADE_BASE - 34 && !covers.some(c => l.x >= c.x && l.x < c.x + c.w && l.y + l.h > c.top)));
+    paintGround(g, zone, rand);
+    paintWires(g, zone);
+    if (zone.theme.lanterns) paintLanternStrings(g, zone);
+    const poles = zone.props.filter(p => p.kind === 'pole').map(p => p.x);
+    for (let i = 0; i < 40; i++) {
+      const sx = Math.floor(rand() * VIRT_W);
+      if (!poles.some(x => Math.abs(x - sx) < 7)) zone.stars.push({ x: sx, y: Math.floor(rand() * 26), ph: rand() * 6 });
+    }
+    zone.props.forEach(p => p.lights.forEach(l => zone.lights.push(l)));
+    zone.shops.forEach(s => s.signLight && zone.lights.push(s.signLight));
+    zone.bg = cvs;
+  }
+
+  // ── Per-frame effects: noren, lanterns, neon, water ──
+  function drawFx(ctx, f, t) {
+    if (f.kind === 'noren') {
+      const pw = Math.floor(f.w / 3);
+      px(ctx, f.x - 1, f.y - 1, f.w + 2, 1, '#2A1C10');
+      for (let i = 0; i < 3; i++) {
+        const c = f.c2 && i === 2 ? f.c2 : f.c;
+        const sway = Math.round(Math.sin(t / 650 + i * 1.3 + f.x) * 0.9);
+        const x0 = f.x + i * pw;
+        px(ctx, x0, f.y, pw - 1, 4, c);
+        px(ctx, x0 + sway, f.y + 4, pw - 1, f.h - 4, c);
+      }
+      px(ctx, f.x + Math.floor(f.w / 2) - 1, f.y + 2, 2, 2, '#F0EEE8');
+    } else if (f.kind === 'lantern') {
+      const x = f.x + Math.round(Math.sin(t / 800 + f.x * 0.37) * 0.7), y = f.y;
+      px(ctx, f.x + 1, y - 2, 1, 2, '#2A1A10');
+      if (f.small) { px(ctx, x, y, 3, 4, f.c); px(ctx, x, y, 3, 1, '#1A1410'); return; }
+      px(ctx, x, y, 3, 5, f.c); px(ctx, x - 1, y + 1, 5, 3, f.c);
+      px(ctx, x, y, 3, 1, '#1A1410'); px(ctx, x, y + 4, 3, 1, '#1A1410');
+    } else if (f.kind === 'neon') {
+      const cyc = Math.floor(t / 1200);
+      const flick = Math.sin(t * 0.013 + f.x) > 0.985;
+      const c = flick ? '#4A4050' : f.colors[cyc % f.colors.length];
+      const c2 = f.colors[(cyc + 1) % f.colors.length];
+      px(ctx, f.x, f.y, f.w, 1, c); px(ctx, f.x, f.y + f.h - 1, f.w, 1, c);
+      px(ctx, f.x, f.y, 1, f.h, c); px(ctx, f.x + f.w - 1, f.y, 1, f.h, c);
+      // Marquee bulbs chase around the top edge (palette-cycling look)
+      const step = Math.floor(t / 140);
+      for (let i = 0; i < f.w - 4; i += 2) if ((i / 2 + step) % 3 === 0) px(ctx, f.x + 2 + i, f.y + 2, 1, 1, '#FFF0A0');
+      const cx = f.x + Math.floor(f.w / 2), cy = f.y + Math.floor(f.h / 2);
+      if (f.heart) {
+        px(ctx, cx - 3, cy - 1, 2, 2, c2); px(ctx, cx + 1, cy - 1, 2, 2, c2);
+        px(ctx, cx - 3, cy, 6, 2, c2); px(ctx, cx - 2, cy + 2, 4, 1, c2); px(ctx, cx - 1, cy + 3, 2, 1, c2);
+      } else {
+        for (let i = -10; i <= 10; i++) px(ctx, cx + i, cy + ((Math.floor((i + step) / 2) & 1) ? 0 : 1), 1, 1, c2);
+      }
+    }
+  }
+
+  function drawWater(ctx, t) {
+    const off = Math.floor(t / 180);
+    for (let y = 187; y < VIRT_H; y++) {
+      const shift = (y & 1) ? off : -off;
+      for (let x = (((y * 5 + shift) % 11) + 11) % 11; x < VIRT_W; x += 11)
+        px(ctx, x, y, 2 + (y & 1), 1, (y + off) % 3 ? '#4A82AA' : '#8AB8D8');
+    }
+  }
+
+  // ── Actors ──
+  function drawActorImg(ctx, img, x, y, s) {
+    const w = Math.round(img.width * s), h = Math.round(img.height * s);
+    const sw = Math.round(10 * s), fx = Math.round(x), fy = Math.round(y);
+    ctx.fillStyle = 'rgba(0,0,0,0.28)';
+    ctx.fillRect(fx - (sw >> 1), fy - 1, sw, 2);
+    ctx.fillRect(fx - (sw >> 1) + 1, fy - 2, sw - 2, 1);
+    ctx.drawImage(img, fx - (w >> 1), fy - h, w, h);
+  }
+
   function drawPlayer(ctx) {
     const p = rpg.player;
-    const frames = PLAYER_FRAMES[p.dir];
-    const frameIdx = p.walking ? (rpg.animFrame % 2) + 1 : 0;
-    const frame = frames[frameIdx];
-    const scale = 1; // 1:1 in virtual pixels (16×24 sprite)
-    const drawX = p.x - 8; // center sprite
-    const drawY = p.y - 20; // feet at player position
-    frame.forEach((row, ry) => {
-      [...row].forEach((ch, rx) => {
-        const c = PLAYER_COLORS[ch];
-        if (c) {
-          ctx.fillStyle = c;
-          ctx.fillRect(Math.floor(drawX + rx * scale), Math.floor(drawY + ry * scale), scale, scale);
+    if (!rpg.playerSprites) rpg.playerSprites = buildPlayerSprites();
+    const frame = p.walking ? 1 + (Math.floor(rpg.walkDist / 6) % 2) : 0;
+    drawActorImg(ctx, rpg.playerSprites[p.dir][frame], p.x, p.y, depthScale(p.y));
+  }
+
+  function drawNpc(ctx, n, now) {
+    const blink = now < n.blinkUntil && n.dir !== 'up';
+    const img = blink ? n.sprites[n.dir + '_blink'] : n.sprites[n.dir][0];
+    const s = depthScale(n.y);
+    drawActorImg(ctx, img, n.x, n.y, s);
+    if (!rpg._convoCache) rpg._convoCache = loadAllConvos();
+    if (rpg._convoCache[n.scenarioId]) {
+      const bx = Math.round(n.x + 4 * s), by = Math.round(n.y - img.height * s - 4);
+      px(ctx, bx, by, 5, 4, '#FFFFFF'); px(ctx, bx + 1, by + 4, 1, 1, '#FFFFFF');
+      px(ctx, bx + 1, by + 1, 3, 2, '#4488CC');
+    }
+  }
+
+  function updateNpcs(now) {
+    const p = rpg.player;
+    currentZone().npcs.forEach(n => {
+      if (now > n.nextBlink) { n.blinkUntil = now + 140; n.nextBlink = now + 2200 + Math.random() * 3500; }
+      const dx = p.x - n.x, dy = p.y - n.y;
+      if (dx * dx + dy * dy < 45 * 45) {
+        n.dir = Math.abs(dx) > Math.abs(dy) * 1.2 ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'up' : 'down');
+      } else {
+        if (now > n.nextLook) {
+          n.lookDir = ['down', 'down', 'down', 'left', 'right'][Math.floor(Math.random() * 5)];
+          n.nextLook = now + 2500 + Math.random() * 4000;
         }
-      });
+        n.dir = n.lookDir;
+      }
     });
   }
 
-  // ── Draw the town map ──
-  function drawMap(ctx) {
-    // Clear
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, VIRT_W, VIRT_H);
-
-    // Draw all map elements
-    const zone = currentZone();
-    zone.buildings.forEach(b => {
-      ctx.fillStyle = b.fill;
-      ctx.fillRect(b.x, b.y, b.w, b.h);
-
-      // Building roofs
-      if (b.roof) {
-        ctx.fillStyle = b.roof;
-        ctx.fillRect(b.x - 2, b.y - 4, b.w + 4, 6);
-      }
-
-      // Doors
-      if (b.door) {
-        ctx.fillStyle = '#2A1A0A';
-        ctx.fillRect(b.door.x, b.door.y, b.door.w, b.door.h);
-        // Door light
-        ctx.fillStyle = '#AA8844';
-        ctx.fillRect(b.door.x + 1, b.door.y + 1, b.door.w - 2, b.door.h - 2);
-      }
-
-      // Windows for buildings
-      if (b.type === 'building' && b.w >= 40) {
-        // Favorite buildings get warm golden windows
-        const winColor = b.isFav ? '#DDAA44' : '#6088AA';
-        const winGlow  = b.isFav ? '#FFCC66' : '#88AACC';
-        ctx.fillStyle = winColor;
-        ctx.fillRect(b.x + 4, b.y + 8, 8, 8);
-        ctx.fillRect(b.x + b.w - 12, b.y + 8, 8, 8);
-        ctx.fillStyle = winGlow;
-        ctx.fillRect(b.x + 5, b.y + 9, 6, 6);
-        ctx.fillRect(b.x + b.w - 11, b.y + 9, 6, 6);
-        ctx.fillStyle = '#4A3A2A';
-        ctx.fillRect(b.x + 7, b.y + 8, 2, 8);
-        ctx.fillRect(b.x + b.w - 9, b.y + 8, 2, 8);
-      }
-
-      // Favorite glow border — pulsing golden outline
-      if (b.isFav && (b.type === 'building' || b.type === 'park')) {
-        const pulse = Math.sin(Date.now() / 400) * 0.25 + 0.75;
-        // Outer glow (dithered golden pixels)
-        ctx.fillStyle = '#FFCC44';
-        ctx.globalAlpha = pulse * 0.5;
-        for (let gx = -2; gx < b.w + 2; gx += 2) {
-          ctx.fillRect(b.x + gx, b.y - 2, 1, 1);
-          ctx.fillRect(b.x + gx, b.y + b.h + 1, 1, 1);
-        }
-        for (let gy = -2; gy < b.h + 2; gy += 2) {
-          ctx.fillRect(b.x - 2, b.y + gy, 1, 1);
-          ctx.fillRect(b.x + b.w + 1, b.y + gy, 1, 1);
-        }
-        // Solid inner border
-        ctx.globalAlpha = pulse * 0.8;
-        // Top
-        ctx.fillRect(b.x - 1, b.y - 1, b.w + 2, 1);
-        // Bottom
-        ctx.fillRect(b.x - 1, b.y + b.h, b.w + 2, 1);
-        // Left
-        ctx.fillRect(b.x - 1, b.y - 1, 1, b.h + 2);
-        // Right
-        ctx.fillRect(b.x + b.w, b.y - 1, 1, b.h + 2);
-        ctx.globalAlpha = 1;
-      }
-    });
-
-    // Dithered shadows under buildings (Sierra-style)
-    zone.buildings.forEach(b => {
-      if (b.type !== 'building' && b.type !== 'park') return;
-      ctx.fillStyle = 'rgba(0,0,0,0.15)';
-      for (let sx = 0; sx < b.w + 6; sx += 2) {
-        for (let sy = 0; sy < 4; sy += 2) {
-          ctx.fillRect(b.x - 2 + sx, b.y + b.h + sy, 1, 1);
-        }
-      }
-    });
-
-    // Draw building labels — wooden sign style with crisp pixel text
-    const signFont = '8px monospace';
-    zone.buildings.forEach(b => {
-      if (!b.label) return;
-      ctx.font = signFont;
-      const labelText = b.isFav ? '★ ' + b.label : b.label;
-      const signY = Math.round(b.type === 'park' ? b.y + 2 : b.y - 12);
-      const tw = ctx.measureText(labelText).width;
-      const signW = Math.round(tw + 8);
-      const signX = Math.round(b.x + b.w / 2 - signW / 2);
-      // Sign board — golden tint for favorites
-      const signBg = b.isFav ? '#3A2A10' : '#3A2A18';
-      const signFg = b.isFav ? '#4A3820' : '#4A3A28';
-      const signHi = b.isFav ? '#5A4828' : '#5A4A38';
-      ctx.fillStyle = signBg;
-      ctx.fillRect(signX, signY, signW, 11);
-      ctx.fillStyle = signFg;
-      ctx.fillRect(signX + 1, signY + 1, signW - 2, 9);
-      ctx.fillStyle = signHi;
-      ctx.fillRect(signX + 1, signY + 1, signW - 2, 1);
-      // Crisp text — golden for favorites
-      const textColor = b.isFav ? '#FFD866' : '#F0E0C0';
-      drawCrispText(ctx, labelText, Math.round(b.x + b.w / 2), signY + 1, signFont, textColor);
-    });
-
-    // Draw zone transition arrows
-    ctx.fillStyle = '#C0A060';
-    ctx.font = 'bold 12px monospace';
-    // Right arrow — always show (infinite world)
-    ctx.textAlign = 'center';
-    const arrowPulse = Math.sin(Date.now() / 300) * 0.3 + 0.7;
-    ctx.globalAlpha = arrowPulse;
-    ctx.fillText('▶', 314, 128);
-    // Left arrow — only if not zone 0
-    if (rpg.zoneIdx > 0) {
-      ctx.fillText('◀', 6, 128);
+  const WALKER_TYPES = Object.keys(NPC_LOOKS);
+  function updateWalkers(dt, now) {
+    const W = rpg.walkers;
+    if (W.length < 2 && now > (rpg.nextWalker || 0)) {
+      const type = WALKER_TYPES[Math.floor(Math.random() * WALKER_TYPES.length)];
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      W.push({
+        sprites: spriteSet('walker|' + type, NPC_LOOKS[type], null),
+        x: dir > 0 ? -10 : VIRT_W + 10, y: 136 + Math.floor(Math.random() * 36),
+        vx: dir * (0.3 + Math.random() * 0.2), dist: 0,
+      });
+      rpg.nextWalker = now + 3000 + Math.random() * 6000;
     }
-    ctx.globalAlpha = 1;
+    for (let i = W.length - 1; i >= 0; i--) {
+      const w = W[i], step = w.vx * dt * depthScale(w.y);
+      w.x += step; w.dist += Math.abs(step);
+      if (w.x < -16 || w.x > VIRT_W + 16) W.splice(i, 1);
+    }
+  }
 
-    // Draw NPCs
-    zone.npcs.forEach(npc => {
-      const sc = findScenario(npc.scenarioId);
-      if (!sc) return;
-      const key = npc.scenarioId;
-      if (!rpg.npcSprites[key]) {
-        rpg.npcSprites[key] = renderNpcToImageData(sc);
-      }
-      const spriteData = rpg.npcSprites[key];
-      if (spriteData) {
-        drawPixelSprite(ctx, spriteData, npc.x - 8, npc.y - 14, 1);
-      }
-      // NPC name label — crisp pixel text
-      let nameText = npc.label.length > 16 ? npc.label.slice(0, 14) + '..' : npc.label;
-      if (npc.isFav) nameText = '★ ' + nameText;
-      const isNear = rpg.nearNpc === npc;
-      const npcFont = '7px monospace';
-      ctx.font = npcFont;
-      const tw = ctx.measureText(nameText).width + 6;
-      const labelY = Math.round(npc.y - 22);
-      const lx = Math.round(npc.x - tw/2);
-      // Background
-      ctx.fillStyle = isNear ? '#C0A060' : '#000000';
-      ctx.globalAlpha = isNear ? 0.9 : 0.7;
-      ctx.fillRect(lx, labelY, Math.round(tw), 10);
-      ctx.globalAlpha = 1;
-      // Border for nearby
-      if (isNear) {
-        ctx.strokeStyle = '#C0A060';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(lx, labelY, Math.round(tw), 10);
-      }
-      // Crisp text
-      const txtColor = isNear ? '#1A1008' : '#E8D8C0';
-      drawCrispText(ctx, nameText, Math.round(npc.x), labelY + 1, npcFont, txtColor);
+  function drawWalker(ctx, w) {
+    const img = w.sprites[w.vx > 0 ? 'right' : 'left'][1 + (Math.floor(w.dist / 5) % 2)];
+    drawActorImg(ctx, img, w.x, w.y, depthScale(w.y));
+  }
 
-      // Show speech bubble indicator if there's a saved conversation
-      if (!rpg._convoCache) rpg._convoCache = loadAllConvos();
-      if (rpg._convoCache[npc.scenarioId]) {
-        const bx = Math.round(npc.x + 6);
-        const by = Math.round(npc.y - 18);
-        // Tiny speech bubble
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(bx, by, 5, 4);
-        ctx.fillRect(bx + 1, by + 4, 1, 1);
-        ctx.fillStyle = '#4488CC';
-        ctx.fillRect(bx + 1, by + 1, 3, 2);
+  // ── Particles: steam + sakura petals ──
+  function updateParticles(dt, zone) {
+    const P = rpg.particles;
+    zone.steamSrc.forEach(s => {
+      if (Math.random() < s.rate * dt * 0.25) P.push({ k: 's', x: s.x + Math.random() * 3 - 1, y: s.y, vx: 0.05 + Math.random() * 0.08, vy: -0.25 - Math.random() * 0.15, life: 0, max: 50 + Math.random() * 40 });
+    });
+    if (zone.petals && P.length < 70 && Math.random() < 0.1 * dt)
+      P.push({ k: 'p', x: Math.random() * VIRT_W - 40, y: -2, vx: 0.25 + Math.random() * 0.2, vy: 0.3 + Math.random() * 0.2, ph: Math.random() * 6, life: 0, max: 900 });
+    for (let i = P.length - 1; i >= 0; i--) {
+      const p = P[i];
+      p.life += dt;
+      p.x += p.vx * dt + (p.k === 'p' ? Math.sin(p.life * 0.05 + p.ph) * 0.3 : 0);
+      p.y += p.vy * dt;
+      if (p.life > p.max || p.y > VIRT_H || p.x > VIRT_W + 4) P.splice(i, 1);
+    }
+  }
+
+  function drawParticles(ctx) {
+    rpg.particles.forEach(p => {
+      const x = Math.round(p.x), y = Math.round(p.y);
+      if (p.k === 's') {
+        const big = p.life > p.max * 0.4 ? 2 : 1;
+        ctx.globalAlpha = (1 - p.life / p.max) * 0.55;
+        px(ctx, x, y, big, big, '#F2F2F2');
+      } else {
+        ctx.globalAlpha = 1;
+        px(ctx, x, y, 1, 1, p.ph > 3 ? '#F8C0D4' : '#F0A0BC');
+        if (Math.sin(p.life * 0.1 + p.ph) > 0.3) px(ctx, x + 1, y, 1, 1, '#F8D0DC');
       }
     });
+    ctx.globalAlpha = 1;
+  }
+
+  // ── Time of day + lighting ──
+  const TINTS = { dawn: '#F0D0C8', dusk: '#E8A080', night: '#38457A' };
+  function timePhase() {
+    if (rpg.timeOverride) return rpg.timeOverride;
+    const d = new Date(), h = d.getHours() + d.getMinutes() / 60;
+    if (h >= 20 || h < 5) return 'night';
+    if (h >= 17) return 'dusk';
+    if (h < 7) return 'dawn';
+    return 'day';
+  }
+
+  const haloCache = {};
+  // Concentric stepped rings rather than a smooth gradient, to stay in the pixel-art palette look
+  function haloImg(c, r) {
+    const key = c + r;
+    if (haloCache[key]) return haloCache[key];
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = r * 2 + 1;
+    const g = cv.getContext('2d');
+    g.fillStyle = c;
+    const bands = [0.18, 0.38, 0.65];
+    for (let y = 0; y <= r * 2; y++) for (let x = 0; x <= r * 2; x++) {
+      const d = Math.hypot(x - r, y - r) / r;
+      if (d >= 1) continue;
+      g.globalAlpha = bands[Math.min(2, Math.floor((1 - d) * 3))];
+      g.fillRect(x, y, 1, 1);
+    }
+    return haloCache[key] = cv;
+  }
+
+  function drawHalo(ctx, x, y, r, c, a, squash) {
+    r = Math.round(r);
+    const img = haloImg(c, r), h = Math.round((r * 2 + 1) * (squash || 1));
+    ctx.globalAlpha = a;
+    ctx.drawImage(img, Math.round(x - r), Math.round(y - h / 2), r * 2 + 1, h);
+  }
+
+  // Tint the background and light the facades; runs before actors so lights never cover them
+  function lightBackground(ctx, zone, phase, t) {
+    ctx.globalCompositeOperation = 'multiply';
+    px(ctx, 0, 0, VIRT_W, VIRT_H, TINTS[phase]);
+    ctx.globalCompositeOperation = 'source-over';
+    if (phase === 'dawn') return;
+    const night = phase === 'night', k = night ? 1 : 0.55;
+    if (night) {
+      zone.stars.forEach(s => {
+        if (Math.sin(t / 700 + s.ph) > -0.6) px(ctx, s.x, s.y, 1, 1, Math.sin(t / 400 + s.ph * 2) > 0.7 ? '#FFFFFF' : '#C8D0E8');
+      });
+      px(ctx, 290, 9, 6, 8, '#F4F0D8'); px(ctx, 289, 10, 8, 6, '#F4F0D8'); px(ctx, 292, 11, 2, 2, '#D8D4BC');
+    }
+    zone.lights.forEach(l => {
+      if (l.type === 'dot') { ctx.globalAlpha = k; px(ctx, l.x, l.y, l.w, l.h, l.c); }
+      else if (l.type === 'sign') { ctx.globalAlpha = k * 0.85; px(ctx, l.x, l.y, l.w, l.h, l.c); }
+      else if (l.type === 'win' && l.on) {
+        ctx.globalAlpha = k * (l.big ? 0.55 : 0.9);
+        px(ctx, l.x, l.y, l.w, l.h, l.c);
+        if (l.lat) {
+          ctx.globalAlpha = k;
+          for (let lx = l.x + 2; lx < l.x + l.w; lx += 3) px(ctx, lx, l.y, 1, l.h, '#7A5A30');
+        }
+      }
+    });
+    ctx.globalCompositeOperation = 'lighter';
+    zone.lights.forEach(l => {
+      if (l.type === 'pool') drawHalo(ctx, l.x, l.y, l.r, l.c, k * 0.25, 0.35);
+      else if (l.type === 'win' && l.on && l.big) drawHalo(ctx, l.x + l.w / 2, l.y + l.h, l.w / 2 + 4, l.c, k * 0.15, 0.4);
+    });
+    zone.fx.forEach(f => {
+      if (f.kind === 'lantern') drawHalo(ctx, f.x + 1, f.y + 2, f.small ? 5 : 8, '#FF9050', k * 0.4);
+      else if (f.kind === 'neon') drawHalo(ctx, f.x + f.w / 2, f.y + f.h / 2, Math.max(f.w, f.h) / 2 + 6, f.colors[Math.floor(t / 1200) % f.colors.length], k * 0.25);
+    });
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = k;
+    zone.fx.forEach(f => { if (f.kind === 'lantern' || f.kind === 'neon') drawFx(ctx, f, t); });
+    ctx.globalAlpha = 1;
+  }
+
+  // Multiply-tint only the sprite pixels of the actor layer (keeps its alpha)
+  function tintLayer(phase) {
+    const L = rpg.layers, g = L.tint.getContext('2d');
+    g.globalCompositeOperation = 'source-over';
+    g.clearRect(0, 0, VIRT_W, VIRT_H);
+    g.drawImage(L.actors, 0, 0);
+    g.globalCompositeOperation = 'multiply';
+    px(g, 0, 0, VIRT_W, VIRT_H, TINTS[phase]);
+    g.globalCompositeOperation = 'destination-in';
+    g.drawImage(L.actors, 0, 0);
+    g.globalCompositeOperation = 'source-over';
+    return L.tint;
+  }
+
+  // Raised light sources (lamp heads, vending machines) glow over whatever stands near them
+  function drawFrontGlows(ctx, zone, phase) {
+    if (phase === 'day' || phase === 'dawn') return;
+    const k = phase === 'night' ? 1 : 0.55;
+    ctx.globalCompositeOperation = 'lighter';
+    zone.lights.forEach(l => { if (l.type === 'glow') drawHalo(ctx, l.x, l.y, l.r, l.c, k * 0.35); });
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+
+  function drawArrows(ctx, t) {
+    ctx.globalAlpha = 0.55 + Math.sin(t / 300) * 0.35;
+    for (let i = 0; i < 5; i++) px(ctx, 312 + i, 150 + i, 1, 9 - i * 2, '#F0D070');
+    if (rpg.zoneIdx > 0) for (let i = 0; i < 5; i++) px(ctx, 7 - i, 150 + i, 1, 9 - i * 2, '#F0D070');
+    ctx.globalAlpha = 1;
+  }
+
+  function render(now) {
+    const ctx = rpg.ctx, zone = currentZone(), phase = timePhase();
+    if (!zone.bg) paintZone(zone);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(zone.bg, 0, 0);
+    if (zone.water) drawWater(ctx, now);
+    zone.fx.forEach(f => drawFx(ctx, f, now));
+    if (phase !== 'day') lightBackground(ctx, zone, phase, now);
+
+    // Actors and props go on their own layer so they can be tinted without facade lights on top
+    if (!rpg.layers) {
+      const mk = () => { const c = document.createElement('canvas'); c.width = VIRT_W; c.height = VIRT_H; return c; };
+      rpg.layers = { actors: mk(), tint: mk() };
+    }
+    const actx = phase === 'day' ? ctx : rpg.layers.actors.getContext('2d');
+    if (actx !== ctx) { actx.clearRect(0, 0, VIRT_W, VIRT_H); actx.imageSmoothingEnabled = false; }
+    // Priority: everything with a baseline is painted back-to-front by Y
+    const list = [];
+    zone.props.forEach(p => list.push({ y: p.y, draw: () => actx.drawImage(p.img, p.x + p.ox, p.y + p.oy) }));
+    zone.npcs.forEach(n => list.push({ y: n.y, draw: () => drawNpc(actx, n, now) }));
+    rpg.walkers.forEach(w => list.push({ y: w.y, draw: () => drawWalker(actx, w) }));
+    list.push({ y: rpg.player.y + 0.5, draw: () => drawPlayer(actx) });
+    list.sort((a, b) => a.y - b.y).forEach(d => d.draw());
+    drawParticles(actx);
+    if (actx !== ctx) ctx.drawImage(tintLayer(phase), 0, 0);
+
+    drawFrontGlows(ctx, zone, phase);
+    drawArrows(ctx, now);
+  }
+
+  // ── Integer-scaled viewport + crisp DOM labels ──
+  function fitViewport() {
+    const vp = document.getElementById('rpgViewport');
+    const W = vp.clientWidth, H = vp.clientHeight;
+    if (rpg.view && rpg.view.W === W && rpg.view.H === H) return;
+    const dpr = window.devicePixelRatio || 1;
+    let best = null;
+    // Integer device-pixel scale; allow up to 1.2× taller pixels like the original 320×200 on a 4:3 CRT
+    for (let sx = 1; sx * VIRT_W <= W * dpr; sx++) {
+      for (let sy = sx; sy <= Math.round(sx * 1.2); sy++) {
+        if (sy * VIRT_H > H * dpr) break;
+        if (!best || sx * sy > best.sx * best.sy || (sx * sy === best.sx * best.sy && sy > best.sy)) best = { sx, sy };
+      }
+    }
+    let cssW, cssH;
+    if (best) { cssW = best.sx * VIRT_W / dpr; cssH = best.sy * VIRT_H / dpr; }
+    else { const s = Math.min(W / VIRT_W, H / VIRT_H); cssW = VIRT_W * s; cssH = VIRT_H * s; }
+    const left = Math.floor((W - cssW) / 2), top = Math.floor((H - cssH) / 2);
+    const layer = document.getElementById('rpgLabels');
+    [rpg.canvas, layer].forEach(el => Object.assign(el.style, { left: left + 'px', top: top + 'px', width: cssW + 'px', height: cssH + 'px' }));
+    layer.style.setProperty('--u', (cssH / VIRT_H) + 'px');
+    rpg.view = { W, H, sx: cssW / VIRT_W, sy: cssH / VIRT_H };
+    rpg.labelZone = null;
+  }
+
+  function layoutLabels() {
+    const layer = document.getElementById('rpgLabels'), v = rpg.view, zone = currentZone();
+    if (!layer || !v) return;
+    layer.innerHTML = '';
+    zone.shops.forEach(shop => {
+      const st = SHOP_STYLES[shop.style] || SHOP_STYLES.street, s = shop.sign;
+      const text = (shop.isFav ? '★' : '') + shop.label;
+      const units = [...text].reduce((n, ch) => n + (ch.charCodeAt(0) < 0x2000 ? 0.55 : 1), 0) || 1;
+      const size = Math.min((s.h - 1) * v.sy, (s.w - 4) * v.sx / units);
+      const el = document.createElement('div');
+      el.className = 'rpg-sign-text';
+      el.textContent = text;
+      el.style.left = (s.x + s.w / 2) * v.sx + 'px';
+      el.style.top = (s.y + s.h / 2 + 0.5) * v.sy + 'px';
+      el.style.fontSize = size.toFixed(1) + 'px';
+      el.style.color = shop.isFav ? '#FFE070' : st.signText;
+      layer.appendChild(el);
+    });
+    rpg.npcTag = document.createElement('div');
+    rpg.npcTag.className = 'rpg-npc-tag';
+    layer.appendChild(rpg.npcTag);
+    rpg.labelZone = zone;
+  }
+
+  function updateNpcTag() {
+    const tag = rpg.npcTag, v = rpg.view, h = rpg.hover;
+    if (!tag || !v) return;
+    const npc = rpg.nearNpc || (h && h.type === 'npc' ? h.obj : null) || (h && h.type === 'shop' ? h.npc : null);
+    if (!npc || rpg.showingDesc || rpg.entering) { tag.classList.remove('show'); return; }
+    const name = (npc.isFav ? '★ ' : '') + npc.label;
+    if (tag.textContent !== name) tag.textContent = name;
+    const top = npc.y - npc.sprites.down[0].height * depthScale(npc.y) - 6;
+    tag.style.left = npc.x * v.sx + 'px';
+    tag.style.top = top * v.sy + 'px';
+    tag.classList.add('show');
+  }
+
+  // ── Pathfinding (A* on a 4px grid over the control screen) ──
+  const GC = 4, GW = VIRT_W / GC, GH = VIRT_H / GC;
+  const NEIGH = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414]];
+  function cellFree(cx, cy) { return cx >= 0 && cy >= 0 && cx < GW && cy < GH && canMove(cx * GC + 2, cy * GC + 2); }
+  function nearestFree(cx, cy) {
+    for (let r = 0; r < 12; r++)
+      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++)
+        if (Math.max(Math.abs(dx), Math.abs(dy)) === r && cellFree(cx + dx, cy + dy)) return { x: cx + dx, y: cy + dy };
+    return null;
+  }
+  function heapPush(h, n) {
+    h.push(n);
+    for (let i = h.length - 1; i > 0;) {
+      const p = (i - 1) >> 1;
+      if (h[p][0] <= h[i][0]) break;
+      [h[p], h[i]] = [h[i], h[p]]; i = p;
+    }
+  }
+  function heapPop(h) {
+    const top = h[0], last = h.pop();
+    if (h.length) {
+      h[0] = last;
+      for (let i = 0; ;) {
+        const l = i * 2 + 1, r = l + 1;
+        let m = i;
+        if (l < h.length && h[l][0] < h[m][0]) m = l;
+        if (r < h.length && h[r][0] < h[m][0]) m = r;
+        if (m === i) break;
+        [h[m], h[i]] = [h[i], h[m]]; i = m;
+      }
+    }
+    return top;
+  }
+  function lineFree(ax, ay, bx, by) {
+    const n = Math.ceil(Math.hypot(bx - ax, by - ay));
+    for (let i = 1; i <= n; i++) if (!canMove(ax + (bx - ax) * i / n, ay + (by - ay) * i / n)) return false;
+    return true;
+  }
+  function findPath(sx, sy, tx, ty) {
+    const s = nearestFree(Math.floor(sx / GC), Math.floor(sy / GC));
+    const goal = nearestFree(Math.floor(tx / GC), Math.floor(ty / GC));
+    if (!s || !goal) return null;
+    const N = GW * GH, gScore = new Float32Array(N).fill(Infinity), came = new Int32Array(N).fill(-1), closed = new Uint8Array(N);
+    const si = s.y * GW + s.x, gi = goal.y * GW + goal.x;
+    const hfn = i => { const dx = Math.abs(i % GW - goal.x), dy = Math.abs(Math.floor(i / GW) - goal.y); return Math.max(dx, dy) + 0.414 * Math.min(dx, dy); };
+    const heap = [[0, si]];
+    gScore[si] = 0;
+    while (heap.length) {
+      const cur = heapPop(heap)[1];
+      if (cur === gi) break;
+      if (closed[cur]) continue;
+      closed[cur] = 1;
+      const cx = cur % GW, cy = Math.floor(cur / GW);
+      for (const [ox, oy, cost] of NEIGH) {
+        const nx = cx + ox, ny = cy + oy;
+        if (!cellFree(nx, ny)) continue;
+        if (ox && oy && (!cellFree(cx + ox, cy) || !cellFree(cx, cy + oy))) continue;
+        const ni = ny * GW + nx, ng = gScore[cur] + cost;
+        if (ng < gScore[ni]) { gScore[ni] = ng; came[ni] = cur; heapPush(heap, [ng + hfn(ni), ni]); }
+      }
+    }
+    if (gi !== si && came[gi] < 0) return null;
+    const cells = [];
+    for (let i = gi; i !== si && i >= 0; i = came[i]) cells.push(i);
+    const pts = cells.reverse().map(i => ({ x: (i % GW) * GC + 2, y: Math.floor(i / GW) * GC + 2 }));
+    if (canMove(tx, ty)) pts.push({ x: tx, y: ty });
+    // String-pull: skip waypoints that are in direct line of sight
+    const out = [];
+    let ax = sx, ay = sy, i = 0;
+    while (i < pts.length) {
+      let j = i;
+      while (j + 1 < pts.length && lineFree(ax, ay, pts[j + 1].x, pts[j + 1].y)) j++;
+      out.push(pts[j]);
+      ax = pts[j].x; ay = pts[j].y; i = j + 1;
+    }
+    return out;
+  }
+
+  function walkTo(x, y, action) {
+    hideDescription();
+    const z = currentZone();
+    x = Math.max(3, Math.min(317, x));
+    y = Math.max(FACADE_BASE + 1, Math.min(z.walkBot, y));
+    const path = findPath(rpg.player.x, rpg.player.y, x, y);
+    rpg.path = path && path.length ? path : null;
+    rpg.pending = rpg.path ? action || null : null;
+    if (!rpg.path && action && action.type === 'talk' && rpg.nearNpc === action.npc) startNpcDialogue(action.npc);
+  }
+  function walkToDoor(shop) { walkTo(shop.door.x + shop.door.w / 2, FACADE_BASE + 3, { type: 'door', shop }); }
+  function walkToNpc(npc, talk) { walkTo(npc.x, npc.y + 9, talk ? { type: 'talk', npc } : null); }
+
+  function runPending(a) {
+    if (a.type === 'talk') { rpg.player.dir = 'up'; startNpcDialogue(a.npc); }
+  }
+
+  // ── Mouse: Sierra-style Walk / Look / Talk cursors ──
+  function toVirt(e) {
+    const r = rpg.canvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / r.width * VIRT_W, y: (e.clientY - r.top) / r.height * VIRT_H };
+  }
+
+  function hitTest(x, y) {
+    const zone = currentZone();
+    const inBox = (bx, by, bw, bh) => x >= bx && x < bx + bw && y >= by && y < by + bh;
+    for (const n of [...zone.npcs].sort((a, b) => b.y - a.y)) {
+      const s = depthScale(n.y), img = n.sprites.down[0], w = img.width * s, h = img.height * s;
+      if (inBox(n.x - w / 2, n.y - h, w, h)) return { type: 'npc', obj: n };
+    }
+    for (const p of [...zone.props].sort((a, b) => b.y - a.y))
+      if (inBox(p.x + p.ox, p.y + p.oy, p.img.width, p.img.height)) return { type: 'prop', obj: p };
+    for (const s of zone.shops)
+      if (inBox(s.x, s.top - 8, s.w, FACADE_BASE - s.top + 12)) return { type: 'shop', obj: s, npc: zone.npcs.find(n => n.shop === s) };
+    return null;
+  }
+
+  function onCanvasMouseDown(e) {
+    if (!rpg.active || rpg.inDialogue || rpg.entering) return;
+    if (e.button === 2) { e.preventDefault(); cycleCursor(); return; }
+    if (e.button !== 0) return;
+    if (rpg.showingDesc) { hideDescription(); return; }
+    const { x, y } = toVirt(e), hit = hitTest(x, y), mode = rpg.cursorMode;
+    if (mode === 'look') {
+      if (!hit) narrate(currentZone().name, 'Shops line the far side of the street. Somewhere, a radio is playing.');
+      else if (hit.type === 'npc') showDescription(hit.obj);
+      else if (hit.type === 'shop') hit.npc ? showDescription(hit.npc) : narrate(hit.obj.label, '');
+      else narrate(hit.obj.look[0], hit.obj.look[1]);
+    } else if (mode === 'talk') {
+      const npc = hit && (hit.type === 'npc' ? hit.obj : hit.type === 'shop' ? hit.npc : null);
+      if (npc) walkToNpc(npc, true);
+      else narrate('…', hit ? "It doesn't have much to say." : "There's nobody there to talk to.");
+    } else if (hit && hit.type === 'shop') walkToDoor(hit.obj);
+    else if (hit && hit.type === 'npc') walkToNpc(hit.obj, false);
+    else walkTo(x, y);
+  }
+
+  function onCanvasMouseMove(e) {
+    if (!rpg.active || rpg.inDialogue) return;
+    const { x, y } = toVirt(e);
+    rpg.hover = hitTest(x, y);
+  }
+
+  function setCursorMode(mode) {
+    rpg.cursorMode = mode;
+    const vp = document.getElementById('rpgViewport');
+    vp.classList.remove('cur-walk', 'cur-look', 'cur-talk');
+    vp.classList.add('cur-' + mode);
+    document.querySelectorAll('.rpg-mode').forEach(el => el.classList.toggle('active', el.dataset.mode === mode));
+  }
+  function cycleCursor() {
+    const m = ['walk', 'look', 'talk'];
+    setCursorMode(m[(m.indexOf(rpg.cursorMode) + 1) % m.length]);
+  }
+
+  // ── Player movement, zone changes and door triggers ──
+  function changeZone(idx, x) {
+    const p = rpg.player;
+    rpg.zoneIdx = idx; p.x = x;
+    rpg.nearNpc = null; rpg.path = null; rpg.pending = null; rpg.hover = null;
+    rpg.walkers = []; rpg.particles = []; rpg.labelZone = null;
+    if (!canMove(p.x, p.y)) {
+      const c = nearestFree(Math.floor(p.x / GC), Math.floor(p.y / GC));
+      if (c) { p.x = c.x * GC + 2; p.y = c.y * GC + 2; }
+    }
+    updateLocationLabel();
+  }
+
+  function enterShop(shop) {
+    const npc = currentZone().npcs.find(n => n.shop === shop);
+    if (!npc) return;
+    rpg.entering = true; rpg.path = null; rpg.pending = null; rpg.keys = {};
+    hideDescription();
+    ditherDissolve(() => {
+      rpg.entering = false;
+      rpg.doorArmed = false;
+      Object.assign(rpg.player, { x: shop.door.x + shop.door.w / 2, y: WALK_TOP + 6, dir: 'down' });
+      startNpcDialogue(npc);
+    });
+  }
+
+  function updatePlayer(dt) {
+    const p = rpg.player;
+    p.walking = false;
+    if (rpg.entering) return;
+    const spd = p.speed * rpg.speedMultiplier * dt * depthScale(p.y);
+    const k = rpg.keys;
+    let dx = (k.ArrowRight || k.KeyD ? 1 : 0) - (k.ArrowLeft || k.KeyA ? 1 : 0);
+    let dy = (k.ArrowDown || k.KeyS ? 1 : 0) - (k.ArrowUp || k.KeyW ? 1 : 0);
+    if (dx || dy) {
+      rpg.path = null; rpg.pending = null;
+      if (rpg.showingDesc) hideDescription();
+      p.dir = dx < 0 ? 'left' : dx > 0 ? 'right' : dy < 0 ? 'up' : 'down';
+      dx *= spd; dy *= spd * 0.7; // depth moves cover more ground, so they're slower
+    } else if (rpg.path) {
+      const wp = rpg.path[0], ex = wp.x - p.x, ey = wp.y - p.y, d = Math.hypot(ex, ey);
+      if (d > 0.01) p.dir = Math.abs(ex) > Math.abs(ey) ? (ex < 0 ? 'left' : 'right') : (ey < 0 ? 'up' : 'down');
+      if (d <= spd) {
+        if (canMove(wp.x, wp.y)) { p.x = wp.x; p.y = wp.y; rpg.walkDist += d; p.walking = true; }
+        rpg.path.shift();
+        if (!rpg.path.length) {
+          const a = rpg.pending;
+          rpg.path = null; rpg.pending = null;
+          if (a) runPending(a);
+        }
+      } else { dx = ex / d * spd; dy = ey / d * spd; }
+    }
+    if (dx || dy) {
+      const ox = p.x, oy = p.y;
+      if (canMove(p.x + dx, p.y)) p.x += dx;
+      if (canMove(p.x, p.y + dy)) p.y += dy;
+      const moved = Math.hypot(p.x - ox, p.y - oy);
+      if (moved > 0.01) { p.walking = true; rpg.walkDist += moved; }
+      else if (rpg.path) { rpg.path = null; rpg.pending = null; }
+    }
+    if (p.x > 316) { changeZone(rpg.zoneIdx + 1, 6); return; }
+    if (p.x < 4 && rpg.zoneIdx > 0) { changeZone(rpg.zoneIdx - 1, 314); return; }
+    const zone = currentZone(), code = ctrlAt(zone, p.x, p.y);
+    if (code >= 2) {
+      const targeted = rpg.pending && rpg.pending.shop === zone.shops[code - 2];
+      if (rpg.doorArmed && (!rpg.path || targeted)) enterShop(zone.shops[code - 2]);
+    } else rpg.doorArmed = true;
   }
 
   // ── Find scenario by ID (from pool or generated) ──
@@ -7586,114 +8555,65 @@ function formatEngBreakdown(text) {
       || SCENARIO_POOL.find(s => s.id === id);
   }
 
-  // ── Collision detection ──
-  function canMove(nx, ny) {
-    // Player hitbox: 8×4 pixels at feet
-    const hx = nx - 4, hy = ny - 2, hw = 8, hh = 4;
-    for (const c of currentZone().collisions) {
-      if (hx < c.x + c.w && hx + hw > c.x && hy < c.y + c.h && hy + hh > c.y) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   // ── Check if near an NPC ──
   function checkNpcProximity() {
     const p = rpg.player;
-    let closest = null;
-    let closestDist = 22; // interaction radius in virtual pixels
-    currentZone().npcs.forEach(npc => {
-      const dx = p.x - npc.x;
-      const dy = p.y - npc.y;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      if (dist < closestDist) {
-        closestDist = dist;
-        closest = npc;
-      }
+    let closest = null, best = 24;
+    currentZone().npcs.forEach(n => {
+      const d = Math.hypot(p.x - n.x, (p.y - n.y) * 1.3);
+      if (d < best) { best = d; closest = n; }
     });
     rpg.nearNpc = closest;
-    const prompt = document.getElementById('rpgInteract');
-    if (closest && !rpg.inDialogue && !rpg.showingDesc) {
-      prompt.classList.add('active');
-    } else {
-      prompt.classList.remove('active');
-    }
-    // Hide description if we walk away
-    if (!closest && rpg.showingDesc) {
-      hideDescription();
-    }
+    document.getElementById('rpgInteract').classList.toggle('active',
+      !!closest && !rpg.inDialogue && !rpg.showingDesc && !rpg.entering);
   }
 
-  // ── Show NPC description (Space key) ──
-  function showDescription(npc) {
-    const sc = findScenario(npc.scenarioId);
-    if (!sc) return;
+  // ── Narrator box (Look) ──
+  function narrate(title, text, char, hint) {
     rpg.showingDesc = true;
-    const overlay = document.getElementById('rpgDescOverlay');
-    document.getElementById('rpgDescTitle').textContent = sc.jp + ' — ' + sc.en;
-    document.getElementById('rpgDescChar').textContent = sc.char;
-    document.getElementById('rpgDescText').textContent = sc.ctx;
-    overlay.classList.add('active');
+    rpg.descNpc = null;
+    document.getElementById('rpgDescTitle').textContent = title || '';
+    const ch = document.getElementById('rpgDescChar');
+    ch.textContent = char || '';
+    ch.style.display = char ? '' : 'none';
+    document.getElementById('rpgDescText').textContent = text || '';
+    document.getElementById('rpgDescHint').textContent = hint || 'Click or ESC to close';
+    document.getElementById('rpgDescOverlay').classList.add('active');
     document.getElementById('rpgInteract').classList.remove('active');
+  }
+
+  function showDescription(npc) {
+    const sc = findScenario(npc.scenarioId) || npc.sc;
+    if (!sc) return;
+    narrate(sc.jp + ' — ' + sc.en, sc.ctx, sc.char, 'ENTER to talk · ESC to close');
+    rpg.descNpc = npc;
   }
 
   function hideDescription() {
     rpg.showingDesc = false;
+    rpg.descNpc = null;
     document.getElementById('rpgDescOverlay').classList.remove('active');
   }
 
   // ── Game loop ──
-  function gameLoop() {
+  function gameLoop(now) {
     if (!rpg.active) return;
-    const ctx = rpg.ctx;
+    now = now || performance.now();
+    const dt = rpg.lastT ? Math.min(3, (now - rpg.lastT) / (1000 / 60)) : 1;
+    rpg.lastT = now;
 
-    // Player movement
+    // Only simulate/draw the streetscape when not in splitscreen chat
     if (!rpg.inDialogue) {
-      let dx = 0, dy = 0;
-      const spd = rpg.player.speed * rpg.speedMultiplier;
-      if (rpg.keys['ArrowLeft'] || rpg.keys['KeyA']) { dx = -spd; rpg.player.dir = 'left'; }
-      if (rpg.keys['ArrowRight'] || rpg.keys['KeyD']) { dx = spd; rpg.player.dir = 'right'; }
-      if (rpg.keys['ArrowUp'] || rpg.keys['KeyW']) { dy = -spd; rpg.player.dir = 'up'; }
-      if (rpg.keys['ArrowDown'] || rpg.keys['KeyS']) { dy = spd; rpg.player.dir = 'down'; }
-
-      rpg.player.walking = dx !== 0 || dy !== 0;
-
-      if (dx !== 0 || dy !== 0) {
-        const nx = rpg.player.x + dx;
-        const ny = rpg.player.y + dy;
-        if (canMove(nx, rpg.player.y)) rpg.player.x = nx;
-        if (canMove(rpg.player.x, ny)) rpg.player.y = ny;
-
-        rpg.walkTimer++;
-        if (rpg.walkTimer % 8 === 0) {
-          rpg.animFrame = (rpg.animFrame + 1) % 4;
-        }
-      } else {
-        rpg.walkTimer = 0;
-      }
-
-      // Zone transitions — check every frame
-      if (rpg.player.x > 312) {
-        rpg.zoneIdx++;
-        rpg.player.x = 16;
-        rpg.nearNpc = null;
-        rpg.npcSprites = {};
-      } else if (rpg.player.x < 8 && rpg.zoneIdx > 0) {
-        rpg.zoneIdx--;
-        rpg.player.x = 304;
-        rpg.nearNpc = null;
-        rpg.npcSprites = {};
-      }
-
+      fitViewport();
+      updatePlayer(dt);
+      const zone = currentZone();
+      updateNpcs(now);
+      updateWalkers(dt, now);
+      updateParticles(dt, zone);
       checkNpcProximity();
-    }
-
-    // Only draw the streetscape when not in splitscreen chat
-    if (!rpg.inDialogue) {
-      drawMap(ctx);
-      drawPlayer(ctx);
-      updateLocationLabel();
+      render(now);
+      if (rpg.labelZone !== zone) layoutLabels();
+      updateNpcTag();
     }
 
     requestAnimationFrame(gameLoop);
@@ -7701,8 +8621,7 @@ function formatEngBreakdown(text) {
 
   // ── Location label ──
   function updateLocationLabel() {
-    const label = document.getElementById('rpgLocationLabel');
-    label.textContent = currentZone().name;
+    document.getElementById('rpgLocationLabel').textContent = currentZone().name;
   }
 
   // ── Start dialogue with NPC (splitscreen mode) ──
@@ -7711,6 +8630,9 @@ function formatEngBreakdown(text) {
     if (!sc) return;
 
     rpg.inDialogue = true;
+    rpg.path = null;
+    rpg.pending = null;
+    rpg.keys = {};
     hideDescription();
 
     // Load any saved conversation for this scenario
@@ -7929,9 +8851,20 @@ function formatEngBreakdown(text) {
     S.scenario = prevScenario;
     S.convo = prevConvo;
     updateFavBtn();
-    // Regenerate zone 0 so the favourite star appears in town
-    if (rpg.zones) delete rpg.zones[0];
+    refreshFavorites();
   };
+
+  // Re-mark favourites in the current street; regenerate other favourite streets lazily
+  function refreshFavorites() {
+    const favIds = new Set(S.favorites.map(f => f.id)), fzc = favZoneCount();
+    Object.keys(rpg.zones).forEach(k => { if (+k < fzc && +k !== rpg.zoneIdx) delete rpg.zones[k]; });
+    const z = rpg.zones[rpg.zoneIdx];
+    if (!z) return;
+    z.shops.forEach(s => { s.isFav = favIds.has(s.sc.id); });
+    z.npcs.forEach(n => { n.isFav = favIds.has(n.scenarioId); });
+    z.bg = null;
+    rpg.labelZone = null;
+  }
 
   window.rpgLeaveChat = function() {
     closeDialogue();
@@ -7960,6 +8893,7 @@ function formatEngBreakdown(text) {
       return;
     }
 
+    if (rpg.entering) { e.preventDefault(); return; }
     rpg.keys[e.code] = true;
 
     if (e.code === 'Escape') {
@@ -7987,10 +8921,13 @@ function formatEngBreakdown(text) {
 
     // Enter: start conversation (from description or proximity)
     if (e.code === 'Enter' && !e.shiftKey) {
-      if (rpg.showingDesc && rpg.nearNpc) {
+      const target = rpg.showingDesc ? rpg.descNpc : null;
+      if (target) {
         hideDescription();
-        startNpcDialogue(rpg.nearNpc);
+        if (rpg.nearNpc === target) startNpcDialogue(target);
+        else walkToNpc(target, true);
       } else if (rpg.nearNpc && !rpg.inDialogue) {
+        hideDescription();
         startNpcDialogue(rpg.nearNpc);
       }
       e.preventDefault();
@@ -8064,16 +9001,15 @@ function formatEngBreakdown(text) {
     // Clear session scenarios so they regenerate
     sessionStorage.removeItem('renshuu_scenarios');
     sessionStorage.removeItem('renshuu_eng_scenarios');
-    // Reset zone cache and NPC sprite cache
     rpg.zones = {};
     rpg.zoneIdx = 0;
-    rpg.npcSprites = {};
     rpg.nearNpc = null;
-    _txtCache && Object.keys(_txtCache).forEach(k => delete _txtCache[k]);
-    // Reset player
-    rpg.player.x = 160;
-    rpg.player.y = 126;
-    rpg.player.dir = 'down';
+    rpg.path = null;
+    rpg.pending = null;
+    rpg.walkers = [];
+    rpg.particles = [];
+    rpg.labelZone = null;
+    Object.assign(rpg.player, { x: 160, y: 150, dir: 'down' });
     if (rpg.inDialogue) closeDialogue();
     updateLocationLabel();
   };
@@ -8140,15 +9076,17 @@ function formatEngBreakdown(text) {
     rpg.ctx = rpg.canvas.getContext('2d');
     rpg.canvas.width = VIRT_W;
     rpg.canvas.height = VIRT_H;
+    rpg.ctx.imageSmoothingEnabled = false;
 
-    rpg.player.x = 160;
-    rpg.player.y = 126;
-    rpg.player.dir = 'down';
-    rpg.player.walking = false;
-    rpg.score = 0;
-    rpg.npcSprites = {};
-    rpg.zones = {};
-    rpg.zoneIdx = 0;
+    Object.assign(rpg.player, { x: 160, y: 150, dir: 'down', walking: false });
+    Object.assign(rpg, {
+      score: 0, zones: {}, zoneIdx: 0, view: null, labelZone: null, walkers: [], particles: [],
+      path: null, pending: null, doorArmed: true, entering: false, hover: null, lastT: 0,
+    });
+    world.classList.toggle('crt-on', localStorage.getItem('renshuu_rpg_crt') === '1');
+    setCursorMode(rpg.cursorMode);
+    updateTimeBtn();
+    updateCrtBtn();
     updateLocationLabel();
 
     document.getElementById('rpgScore').textContent = 'Score: 0 of 100';
@@ -8156,9 +9094,20 @@ function formatEngBreakdown(text) {
 
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('keyup', onKeyUp);
+    window.addEventListener('resize', onResize);
+    if (!rpg.mouseBound) {
+      rpg.canvas.addEventListener('mousedown', onCanvasMouseDown);
+      rpg.canvas.addEventListener('mousemove', onCanvasMouseMove);
+      rpg.canvas.addEventListener('mouseleave', () => { rpg.hover = null; });
+      rpg.canvas.addEventListener('contextmenu', e => e.preventDefault());
+      document.getElementById('rpgDescOverlay').addEventListener('click', hideDescription);
+      rpg.mouseBound = true;
+    }
 
-    gameLoop();
+    requestAnimationFrame(gameLoop);
   }
+
+  function onResize() { rpg.view = null; }
 
   window.rpgLaunch = function() {
     ditherDissolve(rpgInit);
@@ -8172,6 +9121,7 @@ function formatEngBreakdown(text) {
     world.classList.remove('active');
     document.removeEventListener('keydown', onKeyDown);
     document.removeEventListener('keyup', onKeyUp);
+    window.removeEventListener('resize', onResize);
     if (rpg.inDialogue) closeDialogue();
   };
 
@@ -8181,5 +9131,28 @@ function formatEngBreakdown(text) {
     document.getElementById('rpgStatusMsg').textContent =
       rpg.speedMultiplier > 1 ? 'Speed: FAST' : 'Speed: Normal';
   };
+
+  window.rpgSetCursor = setCursorMode;
+
+  window.rpgCycleTime = function() {
+    const opts = [null, 'day', 'dusk', 'night', 'dawn'];
+    rpg.timeOverride = opts[(opts.indexOf(rpg.timeOverride) + 1) % opts.length];
+    updateTimeBtn();
+  };
+  function updateTimeBtn() {
+    const t = rpg.timeOverride;
+    document.getElementById('rpgTimeBtn').textContent = 'Time: ' + (t ? t[0].toUpperCase() + t.slice(1) : 'Auto');
+  }
+
+  window.rpgToggleCrt = function() {
+    const world = document.getElementById('rpgWorld');
+    const on = !world.classList.contains('crt-on');
+    world.classList.toggle('crt-on', on);
+    localStorage.setItem('renshuu_rpg_crt', on ? '1' : '0');
+    updateCrtBtn();
+  };
+  function updateCrtBtn() {
+    document.getElementById('rpgCrtBtn').textContent = 'CRT: ' + (document.getElementById('rpgWorld').classList.contains('crt-on') ? 'On' : 'Off');
+  }
 
 })();

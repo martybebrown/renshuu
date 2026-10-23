@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>練習 — Renshuu</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
-<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@400;500;700&family=Nunito+Sans:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@400;500;700&family=Nunito+Sans:ital,wght@0,400;0,600;0,700;1,400&family=DotGothic16&display=swap" rel="stylesheet">
 <script src="https://unpkg.com/wanakana@5/umd/wanakana.min.js"></script>
 <script src="https://aka.ms/csspeech/jsbrowserpackageraw"></script>
 <link rel="stylesheet" href="styles.css">
@@ -70,20 +70,27 @@
   <div class="sierra-menu">
     <span class="sierra-menu-item" onclick="rpgExit()">Exit</span>
     <span class="sierra-menu-item" onclick="rpgToggleSpeed()">Speed</span>
+    <span class="sierra-menu-item" id="rpgTimeBtn" onclick="rpgCycleTime()">Time: Auto</span>
+    <span class="sierra-menu-item" id="rpgCrtBtn" onclick="rpgToggleCrt()">CRT: Off</span>
     <span class="sierra-menu-item" onclick="rpgReset()">Reset</span>
+    <span class="sierra-menu-sep"></span>
+    <span class="sierra-menu-item rpg-mode" data-mode="walk" onclick="rpgSetCursor('walk')" title="Right-click cycles cursor">Walk</span>
+    <span class="sierra-menu-item rpg-mode" data-mode="look" onclick="rpgSetCursor('look')" title="Right-click cycles cursor">Look</span>
+    <span class="sierra-menu-item rpg-mode" data-mode="talk" onclick="rpgSetCursor('talk')" title="Right-click cycles cursor">Talk</span>
     <span class="sierra-menu-title">練習 RPG — 日本の町</span>
   </div>
-  <div class="rpg-viewport" id="rpgViewport">
+  <div class="rpg-viewport cur-walk" id="rpgViewport">
     <canvas id="rpgCanvas"></canvas>
+    <div class="rpg-labels" id="rpgLabels"></div>
     <div class="rpg-location-label" id="rpgLocationLabel"></div>
-    <div class="rpg-interact-prompt" id="rpgInteract">SPACE info · ENTER talk</div>
+    <div class="rpg-interact-prompt" id="rpgInteract">SPACE look · ENTER talk</div>
     <!-- Description overlay (space to preview) -->
     <div class="rpg-desc-overlay" id="rpgDescOverlay">
       <div class="rpg-desc-box">
         <div class="rpg-desc-title" id="rpgDescTitle"></div>
         <div class="rpg-desc-char" id="rpgDescChar"></div>
         <div class="rpg-desc-text" id="rpgDescText"></div>
-        <div class="rpg-desc-hint">ENTER to talk · ESC to close</div>
+        <div class="rpg-desc-hint" id="rpgDescHint">ENTER to talk · ESC to close</div>
       </div>
     </div>
     <!-- Splitscreen scene view (replaces canvas during conversation) -->
