@@ -2025,6 +2025,12 @@ const CACHE_MIN_CHARS = 2000;
 // Most turns of transcript to replay to the model on each roleplay message.
 const CONVO_WINDOW = 24;
 
+class ClaudeMaxTokensError extends Error {
+  constructor() {
+    super('Claude reached the response length limit. Please try again.');
+  }
+}
+
 async function claude(messages, system = '', maxTokens = 1000, model = null, opts = {}) {
   const cacheable = opts.cache && typeof system === 'string' && system.length >= CACHE_MIN_CHARS;
   const body = {
@@ -2035,7 +2041,9 @@ async function claude(messages, system = '', maxTokens = 1000, model = null, opt
     max_tokens: maxTokens,
   };
   if (model) body.model = model;
+  if (opts.jsonSchema) body.output_config = { format: { type: 'json_schema', schema: opts.jsonSchema } };
   const maxRetries = 3;
+  let retriedLength = false;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const r = await fetch('/.netlify/functions/claude', {
       method: 'POST',
@@ -2052,45 +2060,98 @@ async function claude(messages, system = '', maxTokens = 1000, model = null, opt
     }
     // Success is a streamed SSE body — accumulate the text deltas and return
     // the full string, so every caller keeps its plain-text contract.
-    if ((r.headers.get('content-type') || '').includes('text/event-stream')) {
-      return await readClaudeStream(r);
+    try {
+      if ((r.headers.get('content-type') || '').includes('text/event-stream')) {
+        return await readClaudeStream(r);
+      }
+      // Fallback for a non-streamed JSON response (shouldn't normally happen).
+      const d = await r.json();
+      if (d.error) throw new Error(d.error.message || JSON.stringify(d.error));
+      checkClaudeStopReason(d.stop_reason);
+      return d.content[0].text;
+    } catch (e) {
+      if (e instanceof ClaudeMaxTokensError && opts.jsonSchema && !retriedLength && body.max_tokens < 8192) {
+        body.max_tokens = Math.min(body.max_tokens * 2, 8192);
+        retriedLength = true;
+        attempt--;
+        continue;
+      }
+      throw e;
     }
-    // Fallback for a non-streamed JSON response (shouldn't normally happen).
-    const d = await r.json();
-    if (d.error) throw new Error(d.error.message || JSON.stringify(d.error));
-    return d.content[0].text;
   }
+}
+
+function checkClaudeStopReason(reason) {
+  if (reason === 'max_tokens') throw new ClaudeMaxTokensError();
+  if (reason === 'model_context_window_exceeded') throw new Error('Claude exceeded its context window. Please try again with less context.');
+  if (reason === 'refusal') throw new Error('Claude declined to generate this response. Please try again.');
+  if (reason && reason !== 'end_turn') throw new Error(`Claude stopped unexpectedly (${reason}). Please try again.`);
 }
 
 // Read an Anthropic SSE stream and return the concatenated assistant text.
 async function readClaudeStream(r) {
   const reader = r.body.getReader();
   const decoder = new TextDecoder();
-  let buf = '', text = '';
+  let buf = '', text = '', stopReason = null, stopped = false;
+  function processLine(line) {
+    const s = line.trim();
+    if (!s.startsWith('data:')) return;
+    const payload = s.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let evt;
+    try { evt = JSON.parse(payload); } catch { throw new Error('Invalid data in Claude response stream. Please try again.'); }
+    if (evt.type === 'content_block_delta' && typeof evt.delta?.text === 'string') {
+      text += evt.delta.text;
+    } else if (evt.type === 'message_delta' && evt.delta?.stop_reason) {
+      stopReason = evt.delta.stop_reason;
+    } else if (evt.type === 'message_stop') {
+      stopped = true;
+    } else if (evt.type === 'error') {
+      throw new Error(evt.error?.message || 'stream error');
+    }
+  }
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
     buf += decoder.decode(value, { stream: true });
     const lines = buf.split('\n');
     buf = lines.pop(); // keep the trailing, possibly-incomplete line
-    for (const line of lines) {
-      const s = line.trim();
-      if (!s.startsWith('data:')) continue;
-      const payload = s.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      let evt;
-      try { evt = JSON.parse(payload); } catch { continue; }
-      if (evt.type === 'content_block_delta' && typeof evt.delta?.text === 'string') {
-        text += evt.delta.text;
-      } else if (evt.type === 'error') {
-        throw new Error(evt.error?.message || 'stream error');
-      }
-    }
+    for (const line of lines) processLine(line);
   }
+  buf += decoder.decode();
+  if (buf) processLine(buf);
+  if (!stopped || !stopReason) throw new Error('Claude response was interrupted. Please try again.');
+  checkClaudeStopReason(stopReason);
   return text;
 }
 
 // ── DRILL MODE ────────────────────────────────────────────────────────────────
+const DRILL_SCHEMA = {
+  type: 'object',
+  properties: {
+    drills: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          sentence: { type: 'string' },
+          annotated_sentence: { type: 'string' },
+          target: { type: 'string' },
+          reading: { type: 'string' },
+          meaning: { type: 'string' },
+          translation: { type: 'string' },
+          hint: { type: 'string' },
+          tier: { type: 'string', enum: ['n', 'y', 'm'] },
+        },
+        required: ['sentence', 'annotated_sentence', 'target', 'reading', 'meaning', 'translation', 'hint', 'tier'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['drills'],
+  additionalProperties: false,
+};
+
 function renderDrills() {
   const m = document.getElementById('mainContent');
   m.innerHTML = `
@@ -2172,9 +2233,10 @@ Rules:
     const raw = await claude(
       [{ role: 'user', content: `Generate 5 drills from this vocab list. Prioritise [young] words:\n\n${wordBlock}` }],
       sys,
-      2500
+      4096, null, { jsonSchema: DRILL_SCHEMA }
     );
-    const { drills } = parseLooseJSON(raw);
+    const { drills } = JSON.parse(raw);
+    if (!Array.isArray(drills) || drills.length !== 5) throw new Error('Claude did not return five drills. Please try again.');
     // The model still occasionally targets one word twice, so drop repeats
     // rather than showing the student the same blank again.
     const seen = new Set();
@@ -3052,6 +3114,37 @@ function parseLooseJSON(raw) {
   throw new SyntaxError('Could not parse JSON response');
 }
 
+const COMPOSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    theme: { type: 'string' },
+    theme_jp: { type: 'string' },
+    prompts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          idea: { type: 'string' },
+          constraint: { type: 'string' },
+          hints: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { jp: { type: 'string' }, reading: { type: 'string' }, en: { type: 'string' } },
+              required: ['jp', 'reading', 'en'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['idea', 'constraint', 'hints'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['theme', 'theme_jp', 'prompts'],
+  additionalProperties: false,
+};
+
 async function genComposeBatch(override = '', smart = false) {
   const zone = document.getElementById('composeZone');
   const btn = document.getElementById('genComposeBtn');
@@ -3124,9 +3217,10 @@ Rules:
     const raw = await claude(
       [{ role: 'user', content: `${themeLine}${focusDirective}\n\nStudent's vocabulary:\n\n${wordBlock}` }],
       sys,
-      1200
+      4096, null, { jsonSchema: COMPOSE_SCHEMA }
     );
-    const parsed = parseLooseJSON(raw);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.prompts) || parsed.prompts.length !== 5) throw new Error('Claude did not return five prompts. Please try again.');
     S.compose.smart = smart;
     S.compose.focusLabels = focusLabels;
     S.compose.theme = smart ? (parsed.theme || 'Targeted practice') : (parsed.theme || (override || 'Free composition'));
@@ -3147,7 +3241,7 @@ Rules:
     }));
     paintCompose();
   } catch (e) {
-    if (zone) zone.innerHTML = `<div style="color:var(--red);font-size:12px">Error: ${e.message}</div>`;
+    if (zone) zone.innerHTML = `<div style="color:var(--red);font-size:12px">Error: ${escHtml(e.message)}</div>`;
     markSplashReady();
   }
   if (btn) btn.disabled = false;

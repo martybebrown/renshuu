@@ -4,9 +4,9 @@ export default async (req) => {
   const json = (body, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-  let messages, system, max_tokens, model;
+  let messages, system, max_tokens, model, output_config;
   try {
-    ({ messages, system, max_tokens, model } = await req.json());
+    ({ messages, system, max_tokens, model, output_config } = await req.json());
   } catch {
     return json({ error: { message: 'Invalid request body' } }, 400);
   }
@@ -25,6 +25,7 @@ export default async (req) => {
         max_tokens: max_tokens || 1000,
         system: system || '',
         messages,
+        ...(output_config ? { output_config } : {}),
         // Stream so bytes start flowing within ~1-2s. A synchronous Netlify
         // function is killed at 10s of wall-clock time; an actively streaming
         // response keeps the connection alive for the full generation, so long
