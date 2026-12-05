@@ -2171,10 +2171,10 @@ Rules:
   try {
     const raw = await claude(
       [{ role: 'user', content: `Generate 5 drills from this vocab list. Prioritise [young] words:\n\n${wordBlock}` }],
-      sys
+      sys,
+      2500
     );
-    const clean = raw.replace(/```json|```/g, '').trim();
-    const { drills } = JSON.parse(clean);
+    const { drills } = parseLooseJSON(raw);
     // The model still occasionally targets one word twice, so drop repeats
     // rather than showing the student the same blank again.
     const seen = new Set();
