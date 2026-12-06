@@ -1354,6 +1354,12 @@ pre.code {
   font-family: 'Nunito Sans', sans-serif;
 }
 .correction-fix { color: #5a9e6a; font-weight: bold; }
+.corr-more { margin-top: 4px; }
+.corr-more summary { cursor: pointer; font-size: 0.9em; opacity: 0.75; list-style: none; }
+.corr-more summary::-webkit-details-marker { display: none; }
+.corr-more summary::before { content: '+ '; }
+.corr-more[open] summary::before { content: '− '; }
+.corr-more > div { margin-top: 3px; }
 .rpg-dialogue-foot {
   display: flex; gap: 6px; margin-top: 6px;
 }

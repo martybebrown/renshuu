@@ -8,6 +8,8 @@ document.addEventListener('DOMContentLoaded', () => {
   if (vocabReinforce === '0') document.getElementById('vocabReinforce').checked = false;
   const vLvlSlider = document.getElementById('vocabLevel');
   if (vLvlSlider) { const vLvl = getVocabLevel(); vLvlSlider.value = String(vLvl); setVocabLevel(vLvl); }
+  const cLvlSlider = document.getElementById('convoLevel');
+  if (cLvlSlider) { const cLvl = getConvoLevel(); cLvlSlider.value = String(cLvl); setConvoLevel(cLvl); }
   syncRandomMixUI();
   // Migrate old favorites format (array of IDs → array of objects)
   if (S.favorites.length && typeof S.favorites[0] === 'string') {
@@ -1503,7 +1505,7 @@ async function breakdownMessage(msg, btn, mi) {
 The Japanese has been split into ${sentences.length} sentence(s):
 ${numbered}
 
-Give the translation as ONE English sentence per Japanese sentence, in the same order, then break down only the first sentence for an N4–N3 learner.
+Give the translation as ONE English sentence per Japanese sentence, in the same order, then break down only the first sentence for a ${CONVO_LEVELS[getConvoLevel()].jlpt} learner.
 
 TRANSLATION:
 1. [English for sentence 1]${sentences.length > 1 ? '\n2. [English for sentence 2]' : ''}${sentences.length > 2 ? '\n3. [English for sentence 3]' : ''}${sentences.length > 3 ? '\n... (one numbered line per Japanese sentence)' : ''}
@@ -1553,7 +1555,7 @@ async function loadSentenceBreakdown(msg, si, mi, inRpg) {
     const reply = await claude([{ role: 'user', content:
 `Full message context: ${plain}
 
-Break down only this sentence for an N4–N3 learner:
+Break down only this sentence for a ${CONVO_LEVELS[getConvoLevel()].jlpt} learner:
 
 SENTENCE: ${sentence}
 MEANING: [English translation]
@@ -2025,6 +2027,13 @@ const CACHE_MIN_CHARS = 2000;
 // Most turns of transcript to replay to the model on each roleplay message.
 const CONVO_WINDOW = 24;
 
+// Roleplay turns run with thinking off. On claude-sonnet-5-5 (the proxy's
+// default model), omitting thinking runs adaptive thinking at high effort,
+// which can spend a roleplay turn's whole 500-token budget before any reply
+// is written. A chat reply needs no deliberation, and thinking off is faster.
+// between_tools is a Sonnet 5.5 setting: revisit this if the default changes.
+const CHAT_OPTS = { thinking: { type: 'between_tools' } };
+
 class ClaudeMaxTokensError extends Error {
   constructor() {
     super('Claude reached the response length limit. Please try again.');
@@ -2041,6 +2050,7 @@ async function claude(messages, system = '', maxTokens = 1000, model = null, opt
     max_tokens: maxTokens,
   };
   if (model) body.model = model;
+  if (opts.thinking) body.thinking = opts.thinking;
   if (opts.jsonSchema) body.output_config = { format: { type: 'json_schema', schema: opts.jsonSchema } };
   const maxRetries = 3;
   let retriedLength = false;
@@ -5740,24 +5750,36 @@ function escAttr(s) {
   return escHtml(s).replace(/"/g, '&quot;');
 }
 
+// Show the most important fix and the corrected sentence; any further points
+// sit behind a "more" toggle so a correction doesn't stall the conversation.
+// The model is asked to order points by importance, so the first one leads.
 function formatCorrection(s) {
-  // Escape HTML, then convert numbered points to line breaks and bold the error arrows
-  return escHtml(s || '')
-    .replace(/(\d+)\.\s/g, '<br><strong>$1.</strong> ')
-    .replace(/→/g, '<strong>→</strong>')
-    .replace(/✓\s*([^\n<]*)/g, (_m, fix) => {
-      const romaji = fix.trim();
-      // Show the kana alongside the romaji when the fix is pure romaji.
-      let kana = '';
-      try {
-        if (typeof wanakana !== 'undefined' && romaji && !/[\u3040-\u30ff\u4e00-\u9fff]/.test(romaji)) {
-          kana = wanakana.toHiragana(romaji, { passRomaji: false });
-        }
-      } catch (_) {}
-      const inner = kana && kana !== romaji ? `${kana}（${romaji}）` : romaji;
-      return `<br><span class="correction-fix">✓ ${inner}</span>`;
-    })
-    .replace(/^<br>/, '');
+  const raw = (s || '').trim();
+  const fixMatch = raw.match(/✓\s*([^\n]*)\s*$/);
+  const body = (fixMatch ? raw.slice(0, fixMatch.index) : raw).trim();
+  const points = body.split(/\s*(?=\b\d+\.\s)/).map(p => p.replace(/^\d+\.\s+/, '').trim()).filter(Boolean);
+  const pointHtml = p => escHtml(p).replace(/→/g, '<strong>→</strong>');
+
+  let fixHtml = '';
+  if (fixMatch) {
+    const romaji = fixMatch[1].trim();
+    // Show the kana alongside the romaji when the fix is pure romaji.
+    let kana = '';
+    try {
+      if (typeof wanakana !== 'undefined' && romaji && !JP_CHAR_RX.test(romaji)) {
+        kana = wanakana.toHiragana(romaji, { passRomaji: false });
+      }
+    } catch (_) {}
+    const inner = kana && kana !== romaji ? `${kana}（${romaji}）` : romaji;
+    fixHtml = `<span class="correction-fix">✓ ${escHtml(inner)}</span>`;
+  }
+
+  const head = [points[0] ? pointHtml(points[0]) : '', fixHtml].filter(Boolean).join('<br>');
+  const rest = points.slice(1);
+  const more = rest.length
+    ? `<details class="corr-more"><summary>${rest.length} more</summary>${rest.map((p, i) => `<div><strong>${i + 2}.</strong> ${pointHtml(p)}</div>`).join('')}</details>`
+    : '';
+  return head + more;
 }
 
 function pickScenario(id) {
@@ -5810,6 +5832,96 @@ const VOCAB_DIRECTIVES = [
   `Use this known vocabulary as a foundation, but let the conversation flow naturally — freely use new words wherever a native speaker naturally would, while keeping the overall level appropriate (around N4–N3) and comprehensible.`,
 ];
 
+// Conversation difficulty: grammar, sentence length and how many unfamiliar
+// words a reply may carry. Separate from the known-words slider, which only
+// controls which vocabulary the model leans on.
+const CONVO_LEVELS = [
+  {
+    name: 'Easy', jlpt: 'N5',
+    desc: 'N5. Short polite sentences, one idea at a time.',
+    rules: `- Grammar: N5 only. Polite です/ます forms, plain present and past, ～たい, ～ましょう, ～てください, simple て-form. No relative clauses, conditionals, passive, causative or casual contractions.
+- Sentence length: most sentences under 12 Japanese characters, never over 20. One clause per sentence.
+- Unfamiliar words: at most ONE word per reply that is not in the student's known vocabulary, and only a very common one.`,
+  },
+  {
+    name: 'Standard', jlpt: 'N5 to N4',
+    desc: 'N5 to N4. Everyday speech with simple joins.',
+    rules: `- Grammar: N5 and N4. Polite form by default. Simple joins are fine (から, けど, て-form linking two actions, ～と思います, ～たことがあります, simple ～たら), but at most ONE join per sentence. No stacked clauses, no heavy keigo.
+- Sentence length: most sentences under 18 Japanese characters, never over 28.
+- Unfamiliar words: at most ONE word per reply that is not in the student's known vocabulary.`,
+  },
+  {
+    name: 'Stretch', jlpt: 'N4 to N3',
+    desc: 'N4 to N3. More natural speech, still clear.',
+    rules: `- Grammar: N4 and N3 welcome. Casual speech is fine if it suits the character. Never more than two clauses in one sentence.
+- Sentence length: most sentences under 25 Japanese characters, never over 40.
+- Unfamiliar words: up to TWO per reply, with the meaning clear from context.`,
+  },
+];
+
+function getConvoLevel() {
+  const raw = localStorage.getItem('renshuu_convo_level');
+  return raw === null ? 1 : Math.max(0, Math.min(2, parseInt(raw, 10) || 0));
+}
+
+function setConvoLevel(v) {
+  const lvl = Math.max(0, Math.min(2, parseInt(v, 10) || 0));
+  localStorage.setItem('renshuu_convo_level', String(lvl));
+  const descEl = document.getElementById('convoLevelDesc');
+  if (descEl) descEl.textContent = `${CONVO_LEVELS[lvl].name}: ${CONVO_LEVELS[lvl].desc} Applies from the next conversation or reset.`;
+}
+
+// Target words for a conversation: words the student has studied (young first,
+// a little mature), never the new tier. New words belong in drills; dropping
+// them into conversation is what made replies hard to follow.
+function pickConvoWords(n = 5) {
+  const words = list => list.filter(c => c.kind !== 'phrase');
+  const young = shuffle(words(S.cards.young)).map(c => ({ ...c, tier: 'y' }));
+  const mature = shuffle(words(S.cards.mature)).map(c => ({ ...c, tier: 'm' }));
+  const picked = [...young.slice(0, n - 1), ...mature.slice(0, 1)];
+  // Top up from either tier if one is thin; only fall back to the new tier if
+  // the deck has nothing studied yet.
+  for (const c of [...young.slice(n - 1), ...mature.slice(1)]) {
+    if (picked.length >= n) break;
+    picked.push(c);
+  }
+  return picked.length ? shuffle(picked) : pickWords(n);
+}
+
+// One-word-per-turn reminder for target words the character hasn't used yet.
+// Listing every unused word made the model cram them all into one reply.
+function vocabNudge(convo) {
+  if (localStorage.getItem('renshuu_vocab_reinforce') === '0' || !S.sessionWords?.length) return null;
+  const allText = convo.filter(m => m.role === 'assistant' && m.content !== '…').map(m => m.content).join(' ');
+  for (const w of S.sessionWords) {
+    if (allText.includes(w.jp)) S.usedWords.add(w.jp);
+  }
+  const unused = S.sessionWords.filter(w => !S.usedWords.has(w.jp));
+  if (!unused.length) return null;
+  const w = unused[Math.floor(Math.random() * unused.length)];
+  return `[System: If it fits naturally this turn, use this word: ${w.jp}（${w.en}）. Skip it if it would feel forced, and keep to the level and length rules.]`;
+}
+
+// Per-turn note pinning the [Correction] block to the newest message. Earlier
+// turns were already reviewed, so re-correcting them only repeats old feedback.
+// The hiragana rule lives here too: in the system prompt alone it was ignored.
+function correctionScope(text) {
+  return `[System: For the [Correction: ...] block, evaluate ONLY the student's newest message, quoted here: "${text}". Every earlier student message has ALREADY been reviewed in previous turns. Do NOT correct, re-correct, or even mention them. Hiragana where kanji could be used is NOT an error (their romaji is auto-converted), and neither is spacing or punctuation. If this newest message has no real grammar or vocab errors, omit the [Correction] block entirely.]`;
+}
+
+// Per-turn length target. Asking the model for a length mix in the system
+// prompt alone doesn't work: it settles on two sentences every time. Rolling
+// the target here gives the short/long rhythm of real speech.
+function lengthHint() {
+  const r = Math.random();
+  const target = r < 0.35
+    ? 'a short reaction or a few words only (e.g. そうですか！ / いいですね。 / a quick answer)'
+    : r < 0.75
+      ? 'one short sentence'
+      : 'two short sentences';
+  return `[System: This turn, reply with ${target}. Only go longer if the student asked something that truly needs it.]`;
+}
+
 function getVocabLevel() {
   const raw = localStorage.getItem('renshuu_vocab_level');
   if (raw !== null) return Math.max(0, Math.min(3, parseInt(raw, 10) || 0));
@@ -5838,15 +5950,16 @@ const KNOWN_LIST_CAP = [800, 600, 350, 0];
 const PHRASE_LIST_CAP = [40, 30, 20, 0];
 
 function buildSysPrompt(sc) {
-  const words = pickWords(12);
+  const words = pickConvoWords(5);
   S.sessionWords = words;
-  const youngList = words.filter(w => w.tier === 'y').map(w => `${w.jp}（${w.en}）`).join('、');
-  const allList  = words.map(w => `${w.jp} = ${w.en}`).join(', ');
+  const targetList = words.map(w => `${w.jp}（${w.en}）`).join('、');
   S.usedWords = new Set();
+  const level = CONVO_LEVELS[getConvoLevel()];
   // Build compact known-words list from the Anki deck, scaled by the vocab-level
-  // slider. New/young come first so the cap keeps the least-mastered words.
+  // slider. Mature words come first: they are what makes a reply easy to read,
+  // so the cap must keep them. New-tier cards aren't known yet and are left out.
   const vocabLevel = getVocabLevel();
-  const deck = [...S.cards.new, ...S.cards.young, ...S.cards.mature];
+  const deck = [...S.cards.mature, ...S.cards.young];
   const allKnown = deck
     .filter(c => c.kind !== 'phrase')
     .map(c => c.jp)
@@ -5861,19 +5974,23 @@ function buildSysPrompt(sc) {
     .join('、');
   S.sysPrompt = `You are playing the role of ${sc.char}. Scenario: ${sc.en}. ${sc.ctx}
 
-VOCABULARY TO USE NATURALLY: ${allList}
-PRIORITY — embed these YOUNG words (studied but not yet mastered) whenever natural: ${youngList || '(none this session)'}
-${knownList ? `\nSTUDENT'S KNOWN VOCABULARY (from their Anki deck, least-mastered first): ${knownList}\nIMPORTANT: ${VOCAB_DIRECTIVES[vocabLevel]}\n` : ''}${phraseList ? `\nSENTENCE PATTERNS THE STUDENT HAS STUDIED (mirror these structures where they fit naturally): ${phraseList}\n` : ''}
-Rules:
-1. Respond in Japanese only. STRICT LIMIT: 1–3 sentences. Most replies should be 1–2 sentences — like a real conversation, not a monologue. One-word or one-phrase reactions (え？本当？ / そうだね / いいね！) are great. NEVER write 4+ sentences. This is a back-and-forth dialogue, not a speech.
-2. Weave in vocab from the list, especially the priority young words.
-3. Stay in character. Ask a natural follow-up question each turn (but not every single turn — sometimes just react).
-4. After your Japanese, if the student made errors in their MOST RECENT message ONLY (grammar, vocab, particle, conjugation, word choice, unnatural phrasing), add: [Correction: explain what was wrong, what it should be, and briefly why. Cover every mistake in that ONE message — don't skip any. Be specific: show the wrong text → correct text. Use numbered points (1. 2. 3.) for multiple errors so each is clear. CRITICAL: correct ONLY the student's single newest message. Every earlier message has already been reviewed in a previous turn — never correct, re-correct, or reference anything from before, even if those messages still contain mistakes. If the newest message alone is error-free, omit the [Correction] block entirely. Then, on the LAST line, write a full corrected version of what the student should have said, entirely in romaji, prefixed exactly with "✓ ". Example: "1. だれごらい → どのくらい (dono kurai) — だれごらい isn't a word; どのくらい means 'about how much/long'\n✓ kore wa dono kurai desu ka?"]
-5. Aim for N4–N3 level.
-6. Mark EVERY Japanese word with [[word|reading|english]] pipe markers — this includes kanji compounds (with okurigana), katakana words, AND hiragana words/phrases (2+ chars). Use hiragana as the reading for both katakana and hiragana-only words. Do NOT leave any word unmarked — every content word needs a tooltip. Example: [[日本語|にほんご|Japanese]]は[[面白い|おもしろい|interesting]]し、[[コーヒー|こーひー|coffee]]も[[やっぱり|やっぱり|as expected]][[美味しい|おいしい|delicious]]。[[でも|でも|but]][[ちょっと|ちょっと|a little]][[むずかしい|むずかしい|difficult]][[ですね|ですね|isn't it]]。
-7. The student may write in rōmaji (e.g. "watashi wa gakusei desu") — understand it as Japanese and respond naturally. Only correct it if there is an actual grammar or vocab mistake, not just for using romaji.
+TARGET WORDS (studied, worth reinforcing; use them over the conversation, one at a time, never several in one reply): ${targetList || '(none this session)'}
+${knownList ? `\nSTUDENT'S KNOWN VOCABULARY (from their Anki deck, strongest first): ${knownList}\nIMPORTANT: ${VOCAB_DIRECTIVES[vocabLevel]}\n` : ''}${phraseList ? `\nSENTENCE PATTERNS THE STUDENT HAS STUDIED (mirror these structures where they fit naturally): ${phraseList}\n` : ''}
+LEVEL: ${level.name} (${level.jlpt}). The student should understand your reply on first read, without looking anything up.
+${level.rules}
+- Standard Japanese only. No dialect or slang, even if the character is from a region.
 
-REMEMBER: 1–3 sentences MAX for your Japanese reply. This is the most important rule. Short and conversational.`;
+Rules:
+1. Respond in Japanese only. VARY YOUR REPLY LENGTH the way real speech does. Roughly: 4 in 10 replies are a single short reaction or fragment (え、本当？ / いいですね！ / そうそう。), 4 in 10 are one short sentence, 2 in 10 are two sentences. Three sentences only rarely, when the moment needs it. Never four. When a [System: ...] note gives a length target for this turn, follow it. A short reply can still react, tease or ask something.
+2. PERSONALITY, NOT COMPLEXITY: your character's quirks show in WHAT you say (opinions, jokes, odd habits), never in HOW you say it. Even a philosophical, talkative or opinionated character speaks in short, simple, everyday sentences at the level above.
+3. Stay in character. Ask a follow-up question some turns, not every turn. A reaction on its own is fine and lets the student lead.
+4. Talk the way a kind native speaker talks to a learner: reuse a key word or phrase from your last two turns when it fits, so the student meets it again. When the student makes a mistake, say the correct form back naturally inside your in-character reply without pointing it out (student: きのう映画を見ます → you: へえ、きのう映画を見たんですね！).
+5. After your Japanese, if the student made errors in their MOST RECENT message ONLY (grammar, vocab, particle, conjugation, word choice, unnatural phrasing), add: [Correction: explain what was wrong, what it should be, and briefly why. Cover every mistake in that ONE message — don't skip any. Be specific: show the wrong text → correct text. Use numbered points (1. 2. 3.) for multiple errors, ORDERED BY IMPORTANCE: the mistake that most affects meaning comes first. CRITICAL: correct ONLY the student's single newest message. Every earlier message has already been reviewed in a previous turn — never correct, re-correct, or reference anything from before, even if those messages still contain mistakes. If the newest message alone is error-free, omit the [Correction] block entirely. Then, on the LAST line, write a full corrected version of what the student should have said, entirely in romaji, prefixed exactly with "✓ ". Example: "1. だれごらい → どのくらい (dono kurai) — だれごらい isn't a word; どのくらい means 'about how much/long'\n✓ kore wa dono kurai desu ka?"]
+6. Mark EVERY Japanese word with [[word|reading|english]] pipe markers — this includes kanji compounds (with okurigana), katakana words, AND hiragana words/phrases (2+ chars). Use hiragana as the reading for both katakana and hiragana-only words. Do NOT leave any word unmarked — every content word needs a tooltip. Example: [[日本語|にほんご|Japanese]]は[[面白い|おもしろい|interesting]]し、[[コーヒー|こーひー|coffee]]も[[やっぱり|やっぱり|as expected]][[美味しい|おいしい|delicious]]。[[でも|でも|but]][[ちょっと|ちょっと|a little]][[むずかしい|むずかしい|difficult]][[ですね|ですね|isn't it]]。
+7. The student may write in rōmaji (e.g. "watashi wa gakusei desu") — understand it as Japanese and respond naturally. Only correct it if there is an actual grammar or vocab mistake, not just for using romaji. Their romaji is converted to hiragana automatically, so never correct hiragana that could be kanji (きました is fine), spacing, or punctuation.
+8. Output only the character's reply and, when needed, the [Correction] block. Never add notes, self-corrections, drafts or commentary about these rules.
+
+REMEMBER: keep to the ${level.name} level, keep sentences short and simple, and vary your reply length. These are the most important rules.`;
 }
 
 function saveConvoToFavorite() {
@@ -5912,8 +6029,8 @@ Write a brief 2-3 sentence summary in ENGLISH of what happened, the relationship
     S.sysPrompt += `\n\nEPISODE CONTINUITY — This is NOT the first meeting. The student and your character have an ongoing relationship.\nPrevious episode summary: ${summary}\nTIME SKIP: Some time has passed since you last met. Start a new scene — different place, time of day, or situation, but consistent with ${sc.en}. Reference something from the previous conversation naturally. Show that the relationship has progressed. Do NOT repeat the same opening greeting.`;
 
     const reply = await claude(
-      [{ role: 'user', content: 'Continue the story. We meet again after some time has passed. Greet me in character, referencing our previous encounter.' }],
-      S.sysPrompt, 800
+      [{ role: 'user', content: 'Continue the story. We meet again after some time has passed. Greet me in character with a short line or two at my level, referencing our previous encounter.' }],
+      S.sysPrompt, 800, null, CHAT_OPTS
     );
 
     const corrRx = /\[Corrections?:\s*([\s\S]*?)\]?\s*$/i;
@@ -5977,8 +6094,8 @@ async function startChat() {
 
   try {
     const opening = await claude(
-      [{ role: 'user', content: '[Open the scenario with a natural, brief Japanese greeting or question — 1–2 sentences only.]' }],
-      S.sysPrompt, 1000, null, { cache: true }
+      [{ role: 'user', content: '[Open the scenario with one short, natural Japanese greeting or question at the student\'s level.]' }],
+      S.sysPrompt, 1000, null, { cache: true, ...CHAT_OPTS }
     );
     S.convo = [{ role: 'assistant', content: opening, _id: msgId() }];
     updateChat();
@@ -6025,27 +6142,18 @@ async function sendMsg() {
       .slice(-CONVO_WINDOW)
       .map(m => ({ role: m.role, content: m.content }));
 
-    // Vocab reinforcement: track used words and remind about unused ones
+    // Vocab reinforcement: remind about one unused target word
     const reinforceOn = localStorage.getItem('renshuu_vocab_reinforce') !== '0';
-    if (reinforceOn && S.sessionWords?.length) {
-      // Scan all assistant messages for session words already used
-      const allText = S.convo.filter(m => m.role === 'assistant' && m.content !== '…').map(m => m.content).join(' ');
-      for (const w of S.sessionWords) {
-        if (allText.includes(w.jp)) S.usedWords.add(w.jp);
-      }
-      const unused = S.sessionWords.filter(w => !S.usedWords.has(w.jp));
-      if (unused.length > 0) {
-        const nudge = `[System: You haven't used these vocab words yet — try to work them in naturally: ${unused.map(w => `${w.jp}（${w.en}）`).join('、')}]`;
-        msgs.push({ role: 'user', content: nudge });
-      }
-    }
+    const nudge = vocabNudge(S.convo);
+    if (nudge) msgs.push({ role: 'user', content: nudge });
+    msgs.push({ role: 'user', content: lengthHint() });
 
     // Pin the correction scope to the newest message. Earlier user turns have
     // already been reviewed in prior turns, so re-correcting them (a recurring
     // bug) just repeats old feedback. Quote the target so it's unambiguous.
-    msgs.push({ role: 'user', content: `[System: For the [Correction: ...] block, evaluate ONLY the student's newest message, quoted here: "${text}". Every earlier student message has ALREADY been reviewed in previous turns — do NOT correct, re-correct, or even mention them. If this newest message alone has no real errors, omit the [Correction] block entirely.]` });
+    msgs.push({ role: 'user', content: correctionScope(text) });
 
-    const reply = await claude(msgs, S.sysPrompt, 500, null, { cache: true });
+    const reply = await claude(msgs, S.sysPrompt, 500, null, { cache: true, ...CHAT_OPTS });
 
     // parse optional [Correction: ...] — greedy match to final ] since corrections may contain ]] annotation markers
     const corrRx = /\[Corrections?:\s*([\s\S]*?)\]?\s*$/i;
@@ -6537,7 +6645,7 @@ Rules:
 1. Respond in English only. IMPORTANT: Vary your reply length naturally — sometimes short (one word, a question, a brief reaction), sometimes 2–3 sentences. Do NOT always write the same length. Sound natural and conversational.
 2. Stay in character. Ask natural follow-up questions (but not every single turn — sometimes just react).
 3. Keep your English at a natural but accessible level for a beginner-intermediate Japanese learner. Avoid overly complex vocabulary or rare idioms unless they fit the character. Use common, everyday English.
-4. After your English response, if the student made errors in their MOST RECENT message ONLY (grammar, vocabulary, spelling, word order, unnatural phrasing, article usage, preposition mistakes, tense errors), add: [Correction: explain in Japanese what was wrong, what it should be, and briefly why. Cover every mistake in that ONE message — don't skip any. Be specific: show wrong text → correct text. Use numbered points (1. 2. 3.) for multiple errors. Write the explanation entirely in Japanese. CRITICAL: correct ONLY the student's single newest message. Every earlier message has already been reviewed in a previous turn — never correct, re-correct, or reference anything from before, even if those messages still contain mistakes. If the newest message alone is error-free, omit the [Correction] block entirely. Example: "1. I go to school yesterday → I went to school yesterday（過去の出来事なので過去形 went を使います）"]
+4. After your English response, if the student made errors in their MOST RECENT message ONLY (grammar, vocabulary, spelling, word order, unnatural phrasing, article usage, preposition mistakes, tense errors), add: [Correction: explain in Japanese what was wrong, what it should be, and briefly why. Cover every mistake in that ONE message — don't skip any. Be specific: show wrong text → correct text. Use numbered points (1. 2. 3.) for multiple errors, ordered by importance: the mistake that most affects meaning comes first. Write the explanation entirely in Japanese. CRITICAL: correct ONLY the student's single newest message. Every earlier message has already been reviewed in a previous turn — never correct, re-correct, or reference anything from before, even if those messages still contain mistakes. If the newest message alone is error-free, omit the [Correction] block entirely. Example: "1. I go to school yesterday → I went to school yesterday（過去の出来事なので過去形 went を使います）"]
 5. Mark EVERY English word with [[word|カタカナ読み|日本語訳]] pipe markers. Include articles, prepositions, pronouns, and common words. Every single word must be annotated — do NOT leave any word unmarked. Example: [[Hello|ハロー|こんにちは]]! [[How|ハウ|どのように]] [[are|アー|〜です]] [[you|ユー|あなた]] [[doing|ドゥーイング|している]] [[today|トゥデイ|今日]]?
 6. The student may write in Japanese or broken English — understand their intent and respond naturally in English. Only correct actual English mistakes in the [Correction:] block, not Japanese input.
 7. If the student writes entirely in Japanese, that is fine — understand it and continue the conversation in English. Gently encourage them to try English by keeping your responses simple and inviting.`;
@@ -6554,7 +6662,7 @@ async function startEngChat() {
   try {
     const opening = await claude(
       [{ role: 'user', content: '[Open the scenario with a natural, brief English greeting or question — 1–2 sentences only. Remember to annotate every English word with [[word|katakana|japanese]] markers.]' }],
-      S.engSysPrompt, 1000, null, { cache: true }
+      S.engSysPrompt, 1000, null, { cache: true, ...CHAT_OPTS }
     );
     S.engConvo = [{ role: 'assistant', content: opening, _id: msgId() }];
     updateEngChat();
@@ -6596,7 +6704,7 @@ async function sendEngMsg() {
     // reviewed in prior turns) aren't re-corrected.
     msgs.push({ role: 'user', content: `[System: For the [Correction: ...] block, evaluate ONLY the student's newest message, quoted here: "${raw}". Every earlier student message has ALREADY been reviewed in previous turns — do NOT correct, re-correct, or even mention them. If this newest message alone has no real errors, omit the [Correction] block entirely.]` });
 
-    const reply = await claude(msgs, S.engSysPrompt, 1000, null, { cache: true });
+    const reply = await claude(msgs, S.engSysPrompt, 1000, null, { cache: true, ...CHAT_OPTS });
 
     // Parse optional [Correction: ...] — greedy match to final ]
     const corrRx = /\[Corrections?:\s*([\s\S]*?)\]?\s*$/i;
@@ -8786,9 +8894,9 @@ function formatEngBreakdown(text) {
       chatMessages.innerHTML = '<div style="color:#5a5a7a;font-size:12px;text-align:center;padding:20px;font-family:Nunito Sans,sans-serif">Starting conversation...</div>';
 
       claude(
-        [{ role: 'user', content: 'Start the scene. Greet me in character.' }],
+        [{ role: 'user', content: 'Start the scene. Greet me in character with one short line at my level.' }],
         rpg.dialogueState.sysPrompt,
-        800
+        800, null, CHAT_OPTS
       ).then(reply => {
         const { correction: corr, clean } = extractCorrection(reply);
         const msg = { role: 'assistant', content: clean, correction: corr, display: safeAnnotated(buildAnnotated(clean)) };
@@ -8865,21 +8973,13 @@ function formatEngBreakdown(text) {
     const recentConvo = ds.convo.filter(m => !m.divider).slice(-30);
     const messages = recentConvo.map(m => ({ role: m.role, content: m.content }));
 
-    // Vocab reinforcement — same logic as regular sendMsg
-    const reinforceOn = localStorage.getItem('renshuu_vocab_reinforce') !== '0';
-    if (reinforceOn && S.sessionWords?.length) {
-      const allText = ds.convo.filter(m => m.role === 'assistant' && m.content !== '…').map(m => m.content).join(' ');
-      for (const w of S.sessionWords) {
-        if (allText.includes(w.jp)) S.usedWords.add(w.jp);
-      }
-      const unused = S.sessionWords.filter(w => !S.usedWords.has(w.jp));
-      if (unused.length > 0) {
-        const nudge = `[System: You haven't used these vocab words yet — try to work them in naturally: ${unused.map(w => `${w.jp}（${w.en}）`).join('、')}]`;
-        messages.push({ role: 'user', content: nudge });
-      }
-    }
+    // Vocab reinforcement: same one-word nudge as regular sendMsg
+    const nudge = vocabNudge(ds.convo);
+    if (nudge) messages.push({ role: 'user', content: nudge });
+    messages.push({ role: 'user', content: correctionScope(txt) });
+    messages.push({ role: 'user', content: lengthHint() });
 
-    claude(messages, ds.sysPrompt, 500).then(reply => {
+    claude(messages, ds.sysPrompt, 500, null, CHAT_OPTS).then(reply => {
       const { correction: corr, clean } = extractCorrection(reply);
       if (corr) logMistake({ src: 'r', wrote: txt, fix: corr });
       const msg = { role: 'assistant', content: clean, correction: corr, display: safeAnnotated(buildAnnotated(clean)) };

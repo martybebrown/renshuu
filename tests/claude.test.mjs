@@ -127,6 +127,23 @@ test('proxy forwards structured output configuration to Anthropic', async () => 
     assert.equal(response.status, 200);
     assert.deepEqual(upstream.output_config, output_config);
     assert.equal(upstream.stream, true);
+    assert.equal('thinking' in upstream, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('proxy forwards a thinking setting to Anthropic', async () => {
+  const originalFetch = globalThis.fetch;
+  let upstream;
+  globalThis.fetch = async (_url, options) => {
+    upstream = JSON.parse(options.body);
+    return new Response('stream', { headers: { 'content-type': 'text/event-stream' } });
+  };
+  try {
+    const thinking = { type: 'between_tools' };
+    await proxy(new Request('https://example.test', { method: 'POST', body: JSON.stringify({ messages: [], thinking }) }));
+    assert.deepEqual(upstream.thinking, thinking);
   } finally {
     globalThis.fetch = originalFetch;
   }

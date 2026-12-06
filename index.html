@@ -51,10 +51,17 @@
     <input type="range" id="speechSpeed" min="50" max="150" value="100" step="5" style="flex:1;accent-color:var(--accent)" oninput="localStorage.setItem('renshuu_speech_speed',this.value);document.getElementById('speedVal').textContent=this.value+'%';cancelSpeech()" />
     <span style="font-size:9px;color:var(--muted)">150%</span>
   </div>
+  <div class="label" style="margin-top:12px">Conversation Difficulty</div>
+  <div style="display:flex;align-items:center;gap:8px">
+    <span style="font-size:9px;color:var(--muted)">Easy</span>
+    <input type="range" id="convoLevel" min="0" max="2" value="1" step="1" style="flex:1;accent-color:var(--accent)" oninput="setConvoLevel(this.value)" />
+    <span style="font-size:9px;color:var(--muted)">Stretch</span>
+  </div>
+  <div id="convoLevelDesc" style="font-size:9px;color:var(--muted);margin-top:4px;line-height:1.4">Standard: N5 to N4. Everyday speech with simple joins.</div>
   <div class="label" style="margin-top:12px">Roleplay Vocab</div>
   <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;color:var(--fg)">
     <input type="checkbox" id="vocabReinforce" checked onchange="localStorage.setItem('renshuu_vocab_reinforce',this.checked?'1':'0')" style="accent-color:var(--accent)" />
-    <span>Reinforce unused words <span style="font-size:9px;color:var(--muted)">(nudge AI to use vocab it missed)</span></span>
+    <span>Reinforce unused words <span style="font-size:9px;color:var(--muted)">(nudge AI to work in one missed word per turn)</span></span>
   </label>
   <div class="label" style="margin-top:12px">Known Words</div>
   <div style="display:flex;align-items:center;gap:8px">
